@@ -1,6 +1,7 @@
 mod browser;
 mod client;
 mod html;
+mod invitations;
 mod jobs;
 mod me;
 mod messages;
@@ -53,6 +54,9 @@ enum Cmd {
     /// Read and send messages
     #[command(subcommand, alias = "msg")]
     Messages(MsgCmd),
+    /// Connection invitations you received: list, accept, ignore
+    #[command(subcommand, alias = "inv")]
+    Invitations(InvCmd),
     /// Raw signed-in API call, for endpoints lugh does not cover yet
     #[command(subcommand)]
     Api(ApiCmd),
@@ -313,6 +317,28 @@ enum MsgCmd {
 }
 
 #[derive(Subcommand)]
+enum InvCmd {
+    /// Pending invitations, with the sender's headline and note
+    #[command(alias = "ls")]
+    List {
+        #[arg(short = 'n', long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Accept an invitation (id from `list`, sender's public id/profile URL, or name)
+    Accept {
+        who: String,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Ignore (decline) an invitation
+    Ignore {
+        who: String,
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum ApiCmd {
     /// GET /voyager/api/<path>
     Get { path: String },
@@ -354,6 +380,7 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Me(c) => me_cmd(session()?, cli.json, c),
         Cmd::Post(c) => post_cmd(session()?, cli.json, c),
         Cmd::Messages(c) => msg_cmd(&store, pick, cli.json, c),
+        Cmd::Invitations(c) => inv_cmd(session()?, cli.json, c),
         Cmd::Api(c) => {
             let mut v = session()?;
             let res = match c {
@@ -1073,6 +1100,78 @@ fn who(v: &Voyager) -> String {
     match &p.display_name {
         Some(n) => format!("{n} ({})", p.name),
         None => p.name.clone(),
+    }
+}
+
+// ---------------------------------------------------------------- invitations
+
+fn inv_cmd(mut v: Voyager, json: bool, c: InvCmd) -> Result<()> {
+    match c {
+        InvCmd::List { limit } => {
+            let invs = invitations::list(&v, limit)?;
+            if json {
+                return print_json(&invs);
+            }
+            if invs.is_empty() {
+                println!("No pending invitations.");
+            }
+            for i in &invs {
+                let at = i.sent_at.map(fmt_ms).unwrap_or_default();
+                println!("{}  {at}", i.from_name);
+                if let Some(h) = &i.from_headline {
+                    println!("  {h}");
+                }
+                if let Some(id) = &i.from_public_id {
+                    println!("  https://www.linkedin.com/in/{id}/");
+                }
+                if let Some(m) = &i.message {
+                    println!("  Note: \"{}\"", m.replace('\n', "\n        "));
+                }
+                println!("  id: {}\n", i.id);
+            }
+            if !invs.is_empty() {
+                println!("Accept: lugh invitations accept <id or name>   Ignore: lugh invitations ignore <id or name>");
+            }
+            Ok(())
+        }
+        c @ (InvCmd::Accept { .. } | InvCmd::Ignore { .. }) => {
+            let accept = matches!(c, InvCmd::Accept { .. });
+            let (InvCmd::Accept {
+                who: target,
+                dry_run,
+            }
+            | InvCmd::Ignore {
+                who: target,
+                dry_run,
+            }) = c
+            else {
+                unreachable!()
+            };
+            let invs = invitations::list(&v, 100)?;
+            let inv = invitations::pick(&invs, &target)?;
+            v.dry_run = dry_run;
+            invitations::respond(
+                &v,
+                inv,
+                if accept {
+                    invitations::Action::Accept
+                } else {
+                    invitations::Action::Ignore
+                },
+            )?;
+            if dry_run {
+                return Ok(());
+            }
+            if accept {
+                println!("Accepted {}'s invitation as {}.", inv.from_name, who(&v));
+                if let Some(id) = &inv.from_public_id {
+                    println!("Reply: lugh messages send --to {id} -t \"…\"");
+                }
+            } else {
+                println!("Ignored {}'s invitation.", inv.from_name);
+            }
+            Ok(())
+        }
     }
 }
 

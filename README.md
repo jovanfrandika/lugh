@@ -151,6 +151,16 @@ lugh messages send --to jane-doe -t "Hi Jane!"   # public id or profile URL
 lugh messages mark-read 2-YWJjZGVm
 ```
 
+## Invitations
+
+```sh
+lugh invitations list                     # who, their headline, and the note they wrote
+lugh invitations accept 7533101552710893568   # or their public id, profile URL, or name
+lugh invitations ignore "Jane Doe" --dry-run
+```
+
+After accepting, reply to the note with `lugh messages send --to <their public id> -t "…"`.
+
 ## Scripting
 
 Add `--json` to any command for machine-readable output. When LinkedIn changes an
