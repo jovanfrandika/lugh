@@ -1,6 +1,6 @@
 [package]
 name = "lugh"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "LinkedIn from the terminal: multiple accounts, jobs, resume, i18n profile, comments, messages"
 license = "MIT"
