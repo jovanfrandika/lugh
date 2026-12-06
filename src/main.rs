@@ -415,7 +415,7 @@ fn profile_cmd(store: &Store, pick: Option<&str>, json: bool, c: ProfileCmd) -> 
                      Application (Storage) → Cookies → https://www.linkedin.com and copy the\n\
                      values of `li_at` and `JSESSIONID`. Input is hidden.\n\
                      Use a private window per account so each profile keeps its own session.\n\
-                     If LinkedIn rejects these, use `--from-curl` instead (sends all browser cookies)."
+                     LinkedIn often rejects this pair on its own; `--from-curl` is more reliable."
                 );
             }
             let (li_at, jsessionid, cookie, user_agent) = match imported {

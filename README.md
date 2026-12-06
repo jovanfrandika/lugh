@@ -24,17 +24,18 @@ cargo install --git https://github.com/jovanfrandika/lugh
 
 ## Profiles: many accounts at once
 
-lugh signs in with your browser's session cookies. It never sees your password, so 2FA
-and login challenges are not an issue.
+lugh signs in with your browser's session. It never sees your password, so 2FA and
+login challenges are not an issue. LinkedIn checks the session token against the
+browser's other cookies and its User-Agent, so import the whole request:
 
 1. Sign in to linkedin.com as the account. Use a separate private window, or a separate
    browser profile, for each account.
-2. Open DevTools → Application (Storage) → Cookies → `https://www.linkedin.com`.
-3. Copy `li_at` and `JSESSIONID`.
+2. Open DevTools → Network and reload the page.
+3. Right-click any request to `www.linkedin.com` → Copy → Copy as cURL (bash).
 
 ```sh
-lugh profile add work          # prompts for both cookies (input hidden)
-lugh profile add personal
+pbpaste | lugh profile add work --from-curl     # or run it, paste, then Ctrl-D
+lugh profile add personal --from-curl
 lugh profile list              # * marks the default
 lugh profile use personal      # change the default
 lugh profile location "Tokyo, Japan"   # default for `jobs search` on this profile
@@ -42,14 +43,9 @@ lugh profile status --all      # are all sessions still signed in?
 lugh profile remove work
 ```
 
-If LinkedIn rejects freshly copied cookies, import the whole browser request instead.
-LinkedIn may check `li_at` against the browser's other cookies and its User-Agent, and
-this sends exactly what the browser sends. In DevTools → Network, reload the page,
-right-click any request to `www.linkedin.com` → Copy → Copy as cURL (bash), then:
-
-```sh
-pbpaste | lugh profile add work --from-curl     # or run it and paste, then Ctrl-D
-```
+`lugh profile add work` without `--from-curl` prompts for just the `li_at` and
+`JSESSIONID` cookies (DevTools → Application → Cookies). LinkedIn may reject that
+pair on its own, so prefer `--from-curl`.
 
 Every command takes `-p/--profile <name>`, or the `LUGH_PROFILE` environment variable,
 so two terminals can act as two accounts at the same time:
