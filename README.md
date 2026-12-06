@@ -42,6 +42,15 @@ lugh profile status --all      # are all sessions still signed in?
 lugh profile remove work
 ```
 
+If LinkedIn rejects freshly copied cookies, import the whole browser request instead.
+LinkedIn may check `li_at` against the browser's other cookies and its User-Agent, and
+this sends exactly what the browser sends. In DevTools → Network, reload the page,
+right-click any request to `www.linkedin.com` → Copy → Copy as cURL (bash), then:
+
+```sh
+pbpaste | lugh profile add work --from-curl     # or run it and paste, then Ctrl-D
+```
+
 Every command takes `-p/--profile <name>`, or the `LUGH_PROFILE` environment variable,
 so two terminals can act as two accounts at the same time:
 

@@ -1,3 +1,4 @@
+mod browser;
 mod client;
 mod html;
 mod jobs;
@@ -69,6 +70,11 @@ enum ProfileCmd {
         /// The `JSESSIONID` cookie, e.g. ajax:123… (prompted for when omitted)
         #[arg(long, env = "LUGH_JSESSIONID", hide_env_values = true)]
         jsessionid: Option<String>,
+        /// Read a request copied from DevTools ("Copy as cURL") or its Cookie
+        /// header from stdin, and reuse all of the browser's cookies and User-Agent.
+        /// Most reliable: e.g. `pbpaste | lugh profile add work --from-curl`
+        #[arg(long, conflicts_with_all = ["li_at", "jsessionid"])]
+        from_curl: bool,
         /// Save without checking the cookies against LinkedIn
         #[arg(long)]
         no_verify: bool,
@@ -384,24 +390,48 @@ fn profile_cmd(store: &Store, pick: Option<&str>, json: bool, c: ProfileCmd) -> 
             name,
             li_at,
             jsessionid,
+            from_curl,
             no_verify,
         } => {
             store::validate_name(&name)?;
-            if li_at.is_none() || jsessionid.is_none() {
+            let imported = if from_curl {
+                use std::io::{IsTerminal, Read};
+                if std::io::stdin().is_terminal() {
+                    eprintln!(
+                        "In a signed-in linkedin.com tab open DevTools → Network, reload, right-click any\n\
+                         request to www.linkedin.com → Copy → Copy as cURL (bash). Paste it here, then\n\
+                         press Enter and Ctrl-D."
+                    );
+                }
+                let mut buf = String::new();
+                std::io::stdin().read_to_string(&mut buf)?;
+                Some(browser::parse(&buf)?)
+            } else {
+                None
+            };
+            if imported.is_none() && (li_at.is_none() || jsessionid.is_none()) {
                 eprintln!(
                     "Sign in to linkedin.com in your browser as this account, open DevTools →\n\
                      Application (Storage) → Cookies → https://www.linkedin.com and copy the\n\
                      values of `li_at` and `JSESSIONID`. Input is hidden.\n\
-                     Use a private window per account so each profile keeps its own session."
+                     Use a private window per account so each profile keeps its own session.\n\
+                     If LinkedIn rejects these, use `--from-curl` instead (sends all browser cookies)."
                 );
             }
-            let li_at = match li_at {
-                Some(v) => v.trim().to_string(),
-                None => prompt_secret("li_at")?,
-            };
-            let jsessionid = match jsessionid {
-                Some(v) => v.trim().trim_matches('"').to_string(),
-                None => prompt_secret("JSESSIONID")?,
+            let (li_at, jsessionid, cookie, user_agent) = match imported {
+                Some(s) => (s.li_at, s.jsessionid, Some(s.cookie), s.user_agent),
+                None => (
+                    match li_at {
+                        Some(v) => v.trim().to_string(),
+                        None => prompt_secret("li_at")?,
+                    },
+                    match jsessionid {
+                        Some(v) => v.trim().trim_matches('"').to_string(),
+                        None => prompt_secret("JSESSIONID")?,
+                    },
+                    None,
+                    None,
+                ),
             };
             let mut p = Profile {
                 name: name.clone(),
@@ -411,6 +441,8 @@ fn profile_cmd(store: &Store, pick: Option<&str>, json: bool, c: ProfileCmd) -> 
                 public_id: None,
                 member_id: None,
                 location: store.get(&name).ok().and_then(|old| old.location),
+                cookie,
+                user_agent,
             };
             if !no_verify {
                 let id = me::whoami(&Voyager::new(p.clone()))?;

@@ -32,6 +32,13 @@ pub struct Profile {
     /// Default location for `lugh jobs search`.
     #[serde(default)]
     pub location: Option<String>,
+    /// The browser's full Cookie header, when imported with `--from-curl`.
+    /// Sent as-is so LinkedIn sees the same cookies as the browser.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cookie: Option<String>,
+    /// The browser's User-Agent, when imported with `--from-curl`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_agent: Option<String>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -220,6 +227,8 @@ mod tests {
             public_id: None,
             member_id: None,
             location: None,
+            cookie: None,
+            user_agent: None,
         }
     }
 

@@ -92,13 +92,17 @@ impl Voyager {
 
     fn request(&self, method: &str, url: &str, accept: Accept) -> ureq::Request {
         let csrf = self.profile.jsessionid.trim_matches('"');
+        let cookie = match &self.profile.cookie {
+            Some(c) => c.clone(),
+            None => format!("li_at={}; JSESSIONID=\"{csrf}\"", self.profile.li_at),
+        };
         self.agent
             .request(method, url)
-            .set("user-agent", UA)
             .set(
-                "cookie",
-                &format!("li_at={}; JSESSIONID=\"{csrf}\"", self.profile.li_at),
+                "user-agent",
+                self.profile.user_agent.as_deref().unwrap_or(UA),
             )
+            .set("cookie", &cookie)
             .set("csrf-token", csrf)
             .set("x-restli-protocol-version", "2.0.0")
             .set("x-li-lang", "en_US")
@@ -169,9 +173,26 @@ impl Voyager {
             Ok(resp) => {
                 let status = resp.status();
                 if (300..400).contains(&status) {
+                    let revoked = resp
+                        .all("set-cookie")
+                        .iter()
+                        .any(|c| c.trim_start().starts_with("li_at=") && c.contains("1970"));
+                    let why = if revoked {
+                        "LinkedIn rejected its li_at token and told the client to delete it"
+                    } else {
+                        "it is not signed in"
+                    };
+                    let hint = if self.profile.cookie.is_none() {
+                        format!(
+                            "If fresh cookies fail the same way, import the whole browser request instead: \
+                             `pbpaste | lugh profile add {name} --from-curl`"
+                        )
+                    } else {
+                        format!("Copy a fresh request and run `lugh profile add {name} --from-curl` again")
+                    };
                     return Err(NotSignedIn(format!(
-                        "LinkedIn redirected (HTTP {status}): profile '{name}' is not signed in (expired or wrong cookies). \
-                         Run `lugh profile add {name}` with fresh cookies"
+                        "profile '{name}': {why} (HTTP {status}). \
+                         The browser session may have been signed out. {hint}"
                     ))
                     .into());
                 }
