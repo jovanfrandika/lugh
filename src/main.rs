@@ -1,0 +1,1140 @@
+mod client;
+mod html;
+mod jobs;
+mod me;
+mod messages;
+mod posts;
+mod resume;
+mod store;
+mod util;
+
+use anyhow::{bail, Context, Result};
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use client::Voyager;
+use std::path::PathBuf;
+use store::{Profile, Store};
+use util::{fmt_ms, print_json};
+
+/// LinkedIn from the terminal: several accounts at once, job search with
+/// apply links, resume and multi-language profile updates, comments and messages.
+#[derive(Parser)]
+#[command(name = "lugh", version, propagate_version = true)]
+struct Cli {
+    /// Profile to act as (defaults to the one set with `lugh profile use`)
+    #[arg(short, long, global = true, env = "LUGH_PROFILE")]
+    profile: Option<String>,
+
+    /// Print machine-readable JSON
+    #[arg(long, global = true)]
+    json: bool,
+
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Manage signed-in LinkedIn accounts
+    #[command(subcommand)]
+    Profile(ProfileCmd),
+    /// Search jobs, read them, and get the link to apply
+    #[command(subcommand)]
+    Jobs(JobsCmd),
+    /// Upload your resume
+    #[command(subcommand)]
+    Resume(ResumeCmd),
+    /// Show or edit your own profile, per language
+    #[command(subcommand)]
+    Me(MeCmd),
+    /// Comment on and react to other people's posts
+    #[command(subcommand)]
+    Post(PostCmd),
+    /// Read and send messages
+    #[command(subcommand, alias = "msg")]
+    Messages(MsgCmd),
+    /// Raw signed-in API call, for endpoints lugh does not cover yet
+    #[command(subcommand)]
+    Api(ApiCmd),
+}
+
+#[derive(Subcommand)]
+enum ProfileCmd {
+    /// Sign in a profile by pasting its browser session cookies
+    #[command(alias = "login")]
+    Add {
+        name: String,
+        /// The `li_at` cookie (prompted for when omitted)
+        #[arg(long, env = "LUGH_LI_AT", hide_env_values = true)]
+        li_at: Option<String>,
+        /// The `JSESSIONID` cookie, e.g. ajax:123… (prompted for when omitted)
+        #[arg(long, env = "LUGH_JSESSIONID", hide_env_values = true)]
+        jsessionid: Option<String>,
+        /// Save without checking the cookies against LinkedIn
+        #[arg(long)]
+        no_verify: bool,
+    },
+    /// List profiles
+    #[command(alias = "ls")]
+    List,
+    /// Make a profile the default
+    Use { name: String },
+    /// Forget a profile and its cookies
+    #[command(alias = "rm", alias = "logout")]
+    Remove { name: String },
+    /// Check that sessions are still signed in
+    Status {
+        /// Check every profile, not just the selected one
+        #[arg(long)]
+        all: bool,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Level {
+    Internship,
+    Entry,
+    Associate,
+    MidSenior,
+    Director,
+    Executive,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum JobType {
+    FullTime,
+    PartTime,
+    Contract,
+    Temporary,
+    Internship,
+    Volunteer,
+    Other,
+}
+
+#[derive(Args)]
+struct SearchArgs {
+    /// Keywords: title, skills, company… (matched against the whole posting)
+    keywords: Vec<String>,
+    /// City, region or country, e.g. "Jakarta, Indonesia"
+    #[arg(short, long)]
+    location: Option<String>,
+    /// Posted within: 24h, week, month, or a number of seconds
+    #[arg(long)]
+    posted: Option<String>,
+    #[arg(long)]
+    remote: bool,
+    #[arg(long)]
+    hybrid: bool,
+    #[arg(long)]
+    onsite: bool,
+    /// Experience level (repeatable)
+    #[arg(long, value_enum)]
+    level: Vec<Level>,
+    /// Job type (repeatable)
+    #[arg(long = "type", value_enum)]
+    job_type: Vec<JobType>,
+    /// Only jobs with LinkedIn Easy Apply
+    #[arg(long)]
+    easy_apply: bool,
+    /// Newest first instead of most relevant
+    #[arg(long)]
+    recent: bool,
+    /// Radius around --location, in miles
+    #[arg(long)]
+    distance: Option<u32>,
+    /// Keep only jobs whose description contains this word (repeatable; all must match)
+    #[arg(long = "desc-has")]
+    desc_has: Vec<String>,
+    /// Drop jobs whose description contains this word (repeatable)
+    #[arg(long = "desc-not")]
+    desc_not: Vec<String>,
+    /// Number of jobs to show
+    #[arg(short = 'n', long, default_value_t = 25)]
+    limit: usize,
+}
+
+#[derive(Subcommand)]
+enum JobsCmd {
+    /// Search jobs by keywords, location and description
+    #[command(alias = "find")]
+    Search(SearchArgs),
+    /// Show a job's full description and apply link
+    Show { job: String },
+    /// Print the best link to apply and open it in the browser
+    Apply {
+        job: String,
+        /// Only print the link
+        #[arg(long)]
+        no_open: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum ResumeCmd {
+    /// Upload a .pdf/.doc/.docx resume (max 2 MB)
+    Upload {
+        file: PathBuf,
+        #[arg(long)]
+        dry_run: bool,
+        /// LinkedIn media upload type (change only if LinkedIn renames it)
+        #[arg(long, default_value = "RESUME", hide = true)]
+        upload_type: String,
+    },
+    /// Resumes uploaded with lugh for this profile
+    #[command(alias = "ls")]
+    List,
+}
+
+#[derive(Subcommand)]
+enum MeCmd {
+    /// Who this profile is signed in as
+    Whoami,
+    /// Show name, headline and summary in every language
+    Show {
+        /// Only this language, e.g. en_US, id_ID
+        #[arg(long)]
+        locale: Option<String>,
+    },
+    /// Languages your profile is published in
+    Locales,
+    /// Set name, headline or summary for one language
+    Update {
+        /// Language to edit, e.g. en_US, id_ID, ja_JP
+        #[arg(long)]
+        locale: String,
+        #[arg(long)]
+        first_name: Option<String>,
+        #[arg(long)]
+        last_name: Option<String>,
+        #[arg(long)]
+        headline: Option<String>,
+        #[arg(long, conflicts_with = "summary_file")]
+        summary: Option<String>,
+        /// Read the summary ("About") from a file
+        #[arg(long)]
+        summary_file: Option<PathBuf>,
+        /// Allow a language that is not on your profile yet
+        #[arg(long)]
+        force: bool,
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum PostCmd {
+    /// Comment on a post (URL, URN or activity id)
+    Comment {
+        post: String,
+        text: String,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Read a post's comments
+    Comments {
+        post: String,
+        #[arg(short = 'n', long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// React to a post
+    React {
+        post: String,
+        /// LIKE, PRAISE (celebrate), APPRECIATION (support), EMPATHY (love), INTEREST (insightful), ENTERTAINMENT (funny)
+        #[arg(long = "as", default_value = "LIKE")]
+        reaction: String,
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum MsgCmd {
+    /// List recent conversations
+    #[command(alias = "ls")]
+    List {
+        #[arg(short = 'n', long, default_value_t = 20)]
+        limit: usize,
+        /// Only conversations with unread messages
+        #[arg(long)]
+        unread: bool,
+        /// Check the inbox of every profile
+        #[arg(long)]
+        all_profiles: bool,
+    },
+    /// Read a conversation
+    #[command(alias = "read")]
+    Show {
+        conversation: String,
+        #[arg(short = 'n', long, default_value_t = 30)]
+        limit: usize,
+    },
+    /// Reply in a conversation, or message someone with --to
+    Send {
+        /// Conversation id (omit when using --to)
+        #[arg(required_unless_present = "to")]
+        conversation: Option<String>,
+        /// Public id or profile URL of the person to message
+        #[arg(long, conflicts_with = "conversation")]
+        to: Option<String>,
+        /// Message text
+        #[arg(short, long)]
+        text: String,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Mark a conversation as read
+    MarkRead { conversation: String },
+}
+
+#[derive(Subcommand)]
+enum ApiCmd {
+    /// GET /voyager/api/<path>
+    Get { path: String },
+    /// POST JSON to /voyager/api/<path>
+    Post {
+        path: String,
+        #[arg(long)]
+        data: String,
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+fn main() {
+    if let Err(e) = run(Cli::parse()) {
+        eprintln!("error: {e:#}");
+        std::process::exit(1);
+    }
+}
+
+fn run(cli: Cli) -> Result<()> {
+    let store = Store::open()?;
+    let pick = cli.profile.as_deref();
+    let session = || -> Result<Voyager> { Ok(Voyager::new(store.resolve(pick)?)) };
+    match cli.cmd {
+        Cmd::Profile(c) => profile_cmd(&store, pick, cli.json, c),
+        Cmd::Jobs(c) => jobs_cmd(&store, pick, cli.json, c),
+        Cmd::Resume(c) => resume_cmd(&store, session()?, cli.json, c),
+        Cmd::Me(c) => me_cmd(session()?, cli.json, c),
+        Cmd::Post(c) => post_cmd(session()?, cli.json, c),
+        Cmd::Messages(c) => msg_cmd(&store, pick, cli.json, c),
+        Cmd::Api(c) => {
+            let mut v = session()?;
+            let res = match c {
+                ApiCmd::Get { path } => v.get(&path)?,
+                ApiCmd::Post {
+                    path,
+                    data,
+                    dry_run,
+                } => {
+                    v.dry_run = dry_run;
+                    let body = serde_json::from_str(&data).context("--data is not valid JSON")?;
+                    v.post(&path, &body)?
+                }
+            };
+            print_json(&res)
+        }
+    }
+}
+
+// ---------------------------------------------------------------- profiles
+
+fn prompt_secret(label: &str) -> Result<String> {
+    let v = rpassword::prompt_password(format!("{label}: "))?;
+    let v = v.trim().trim_matches('"').to_string();
+    if v.is_empty() {
+        bail!("{label} is required");
+    }
+    Ok(v)
+}
+
+fn profile_cmd(store: &Store, pick: Option<&str>, json: bool, c: ProfileCmd) -> Result<()> {
+    match c {
+        ProfileCmd::Add {
+            name,
+            li_at,
+            jsessionid,
+            no_verify,
+        } => {
+            store::validate_name(&name)?;
+            if li_at.is_none() || jsessionid.is_none() {
+                eprintln!(
+                    "Sign in to linkedin.com in your browser as this account, open DevTools →\n\
+                     Application (Storage) → Cookies → https://www.linkedin.com and copy the\n\
+                     values of `li_at` and `JSESSIONID`. Input is hidden.\n\
+                     Use a private window per account so each profile keeps its own session."
+                );
+            }
+            let li_at = match li_at {
+                Some(v) => v.trim().to_string(),
+                None => prompt_secret("li_at")?,
+            };
+            let jsessionid = match jsessionid {
+                Some(v) => v.trim().trim_matches('"').to_string(),
+                None => prompt_secret("JSESSIONID")?,
+            };
+            let mut p = Profile {
+                name: name.clone(),
+                li_at,
+                jsessionid,
+                display_name: None,
+                public_id: None,
+                member_id: None,
+            };
+            if !no_verify {
+                let id = me::whoami(&Voyager::new(p.clone()))?;
+                p.display_name = Some(id.name);
+                p.public_id = Some(id.public_id);
+                p.member_id = Some(id.member_id);
+            }
+            store.save(&p)?;
+            match &p.display_name {
+                Some(n) => println!("Signed in '{name}' as {n}."),
+                None => println!("Saved '{name}' (not verified)."),
+            }
+            if store.default_name()?.as_deref() == Some(name.as_str()) {
+                println!("'{name}' is the default profile.");
+            }
+            Ok(())
+        }
+        ProfileCmd::List => {
+            let def = store.default_name()?;
+            let list = store.list()?;
+            if json {
+                let rows: Vec<_> = list
+                    .iter()
+                    .map(|p| {
+                        serde_json::json!({
+                            "name": p.name, "default": def.as_deref() == Some(&p.name),
+                            "display_name": p.display_name, "public_id": p.public_id,
+                        })
+                    })
+                    .collect();
+                return print_json(&rows);
+            }
+            if list.is_empty() {
+                println!("No profiles. Add one with `lugh profile add <name>`.");
+            }
+            for p in list {
+                let mark = if def.as_deref() == Some(&p.name) {
+                    "*"
+                } else {
+                    " "
+                };
+                println!(
+                    "{mark} {:<16} {}{}",
+                    p.name,
+                    p.display_name.as_deref().unwrap_or("(unverified)"),
+                    p.public_id
+                        .as_deref()
+                        .map(|id| format!("  linkedin.com/in/{id}"))
+                        .unwrap_or_default()
+                );
+            }
+            Ok(())
+        }
+        ProfileCmd::Use { name } => {
+            store.set_default(&name)?;
+            println!("Default profile is now '{name}'.");
+            Ok(())
+        }
+        ProfileCmd::Remove { name } => {
+            store.remove(&name)?;
+            println!("Removed '{name}'.");
+            Ok(())
+        }
+        ProfileCmd::Status { all } => {
+            let profiles = if all {
+                store.list()?
+            } else {
+                vec![store.resolve(pick)?]
+            };
+            let mut rows = Vec::new();
+            for p in profiles {
+                let name = p.name.clone();
+                let r = me::whoami(&Voyager::new(p));
+                if !json {
+                    match &r {
+                        Ok(id) => println!("{name:<16} ok   {}", id.name),
+                        Err(e) => println!("{name:<16} FAIL {e:#}"),
+                    }
+                }
+                rows.push(serde_json::json!({
+                    "name": name, "ok": r.is_ok(),
+                    "error": r.as_ref().err().map(|e| format!("{e:#}")),
+                }));
+            }
+            if json {
+                print_json(&rows)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+// ---------------------------------------------------------------- jobs
+
+fn parse_posted(s: &str) -> Result<u64> {
+    Ok(match s.to_ascii_lowercase().as_str() {
+        "24h" | "day" | "1d" => 86_400,
+        "week" | "7d" | "1w" => 604_800,
+        "month" | "30d" | "1m" => 2_592_000,
+        other => other
+            .trim_end_matches('s')
+            .parse()
+            .with_context(|| format!("--posted '{s}': use 24h, week, month or seconds"))?,
+    })
+}
+
+fn search_query(a: &SearchArgs) -> Result<jobs::SearchQuery> {
+    let mut workplace = Vec::new();
+    if a.onsite {
+        workplace.push(1);
+    }
+    if a.remote {
+        workplace.push(2);
+    }
+    if a.hybrid {
+        workplace.push(3);
+    }
+    Ok(jobs::SearchQuery {
+        keywords: (!a.keywords.is_empty()).then(|| a.keywords.join(" ")),
+        location: a.location.clone(),
+        posted_within: a.posted.as_deref().map(parse_posted).transpose()?,
+        workplace,
+        experience: a.level.iter().map(|l| *l as u8 + 1).collect(),
+        job_type: a
+            .job_type
+            .iter()
+            .map(|t| match t {
+                JobType::FullTime => 'F',
+                JobType::PartTime => 'P',
+                JobType::Contract => 'C',
+                JobType::Temporary => 'T',
+                JobType::Internship => 'I',
+                JobType::Volunteer => 'V',
+                JobType::Other => 'O',
+            })
+            .collect(),
+        easy_apply: a.easy_apply,
+        sort_recent: a.recent,
+        distance_miles: a.distance,
+    })
+}
+
+fn jobs_cmd(store: &Store, pick: Option<&str>, json: bool, c: JobsCmd) -> Result<()> {
+    match c {
+        JobsCmd::Search(a) => {
+            let q = search_query(&a)?;
+            let filtering = !a.desc_has.is_empty() || !a.desc_not.is_empty();
+            let show_progress = !json && std::io::IsTerminal::is_terminal(&std::io::stderr());
+            let cards = if filtering {
+                // Descriptions are only on the detail page: scan a wider pool.
+                let pool = jobs::search(&q, (a.limit * 4).clamp(25, 150))?;
+                let mut kept = Vec::new();
+                for (i, card) in pool.into_iter().enumerate() {
+                    if kept.len() >= a.limit {
+                        break;
+                    }
+                    if show_progress {
+                        eprint!("\rchecking descriptions… {}", i + 1);
+                    }
+                    let d = match jobs::detail(&card.id) {
+                        Ok(d) => d,
+                        Err(e) => {
+                            client::debug(&format!("skipping {}: {e:#}", card.id));
+                            continue;
+                        }
+                    };
+                    if jobs::contains_all(&d.description, &a.desc_has)
+                        && !jobs::contains_any(&d.description, &a.desc_not)
+                    {
+                        kept.push(card);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(400));
+                }
+                if show_progress {
+                    eprint!("\r\x1b[2K");
+                }
+                kept
+            } else {
+                jobs::search(&q, a.limit)?
+            };
+            if json {
+                return print_json(&cards);
+            }
+            if cards.is_empty() {
+                println!("No jobs found.");
+            }
+            for (i, c) in cards.iter().enumerate() {
+                println!("{:>2}. {} — {}", i + 1, c.title, c.company);
+                let meta: Vec<&str> = [
+                    Some(c.location.as_str()),
+                    c.posted.as_deref(),
+                    c.salary.as_deref(),
+                ]
+                .into_iter()
+                .flatten()
+                .filter(|s| !s.is_empty())
+                .collect();
+                println!("    {}", meta.join(" · "));
+                println!("    {}", c.url);
+            }
+            if !cards.is_empty() {
+                println!(
+                    "\nDetails: lugh jobs show <id or url>   Apply: lugh jobs apply <id or url>"
+                );
+            }
+            Ok(())
+        }
+        JobsCmd::Show { job } => {
+            let d = jobs::detail(&job)?;
+            let external = signed_in_apply_url(store, pick, &d.id);
+            if json {
+                let mut v = serde_json::to_value(&d)?;
+                v["apply_url"] =
+                    serde_json::json!(external.clone().unwrap_or_else(|| d.url.clone()));
+                return print_json(&v);
+            }
+            println!("{}\n{} · {}", d.title, d.company, d.location);
+            let meta: Vec<&str> = [d.posted.as_deref(), d.applicants.as_deref()]
+                .into_iter()
+                .flatten()
+                .collect();
+            if !meta.is_empty() {
+                println!("{}", meta.join(" · "));
+            }
+            for (k, v) in &d.criteria {
+                println!("{k}: {v}");
+            }
+            println!("\n{}\n", d.description);
+            print_apply(&d, external.as_deref());
+            Ok(())
+        }
+        JobsCmd::Apply { job, no_open } => {
+            let id = jobs::parse_job_id(&job)?;
+            let external = signed_in_apply_url(store, pick, &id);
+            let link = external.unwrap_or_else(|| jobs::view_url(&id));
+            if json {
+                return print_json(&serde_json::json!({ "id": id, "apply_url": link }));
+            }
+            println!("{link}");
+            if !no_open {
+                util::open_in_browser(&link)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+/// The company's application URL, if a profile is signed in and the job is off-site.
+fn signed_in_apply_url(store: &Store, pick: Option<&str>, id: &str) -> Option<String> {
+    let p = store.resolve(pick).ok()?;
+    match jobs::apply_url(&Voyager::new(p), id) {
+        Ok(u) => u,
+        Err(e) => {
+            client::debug(&format!("apply url lookup failed: {e:#}"));
+            None
+        }
+    }
+}
+
+fn print_apply(d: &jobs::JobDetail, external: Option<&str>) {
+    match (external, d.apply_kind.as_str()) {
+        (Some(u), _) => {
+            println!("Apply on the company site: {u}");
+            println!("LinkedIn posting:          {}", d.url);
+        }
+        (None, "easy_apply") => println!("Easy Apply on LinkedIn: {}", d.url),
+        (None, "offsite") => println!(
+            "Apply (LinkedIn forwards you to the company site): {}\n\
+             Tip: with a signed-in profile lugh prints the company link directly.",
+            d.url
+        ),
+        _ => println!("Apply: {}", d.url),
+    }
+}
+
+// ---------------------------------------------------------------- resume
+
+fn resume_cmd(store: &Store, mut v: Voyager, json: bool, c: ResumeCmd) -> Result<()> {
+    let dir = store.data_dir(&v.profile().name)?;
+    match c {
+        ResumeCmd::Upload {
+            file,
+            dry_run,
+            upload_type,
+        } => {
+            v.dry_run = dry_run;
+            let up = resume::upload(&v, &file, &upload_type)?;
+            if dry_run {
+                return Ok(());
+            }
+            if json {
+                print_json(&up)?;
+            } else {
+                println!(
+                    "Uploaded {} ({} KB) to '{}'{}.",
+                    up.file,
+                    up.size.div_ceil(1024),
+                    v.profile().name,
+                    up.media_urn
+                        .as_deref()
+                        .map(|u| format!(" as {u}"))
+                        .unwrap_or_default()
+                );
+                println!("Check it at https://www.linkedin.com/jobs/application-settings/");
+            }
+            resume::append_log(&dir, up)
+        }
+        ResumeCmd::List => {
+            let log = resume::load_log(&dir)?;
+            if json {
+                return print_json(&log);
+            }
+            if log.is_empty() {
+                println!("No resumes uploaded with lugh for '{}'.", v.profile().name);
+            }
+            for u in log {
+                println!(
+                    "{}  {:>5} KB  {}",
+                    fmt_ms(u.uploaded_at_ms),
+                    u.size.div_ceil(1024),
+                    u.file
+                );
+            }
+            println!("All resumes: https://www.linkedin.com/jobs/application-settings/");
+            Ok(())
+        }
+    }
+}
+
+// ---------------------------------------------------------------- me
+
+fn my_public_id(v: &Voyager) -> Result<String> {
+    match &v.profile().public_id {
+        Some(id) => Ok(id.clone()),
+        None => Ok(me::whoami(v)?.public_id),
+    }
+}
+
+/// LinkedIn still uses the legacy `in` code for Indonesian (`in_ID`).
+fn match_locale(wanted: &str, supported: &[String]) -> String {
+    if supported.iter().any(|s| s == wanted) {
+        return wanted.to_string();
+    }
+    let alt = match wanted.split_once('_') {
+        Some(("id", c)) => format!("in_{c}"),
+        Some(("in", c)) => format!("id_{c}"),
+        Some(("he", c)) => format!("iw_{c}"),
+        _ => return wanted.to_string(),
+    };
+    if supported.contains(&alt) {
+        alt
+    } else {
+        wanted.to_string()
+    }
+}
+
+fn me_cmd(mut v: Voyager, json: bool, c: MeCmd) -> Result<()> {
+    match c {
+        MeCmd::Whoami => {
+            let id = me::whoami(&v)?;
+            if json {
+                return print_json(&id);
+            }
+            println!("{} ({})", id.name, v.profile().name);
+            if let Some(o) = &id.occupation {
+                println!("{o}");
+            }
+            println!("https://www.linkedin.com/in/{}/", id.public_id);
+            Ok(())
+        }
+        MeCmd::Show { locale } => {
+            let p = me::fetch_profile(&v, &my_public_id(&v)?)?;
+            let only = locale
+                .map(|l| util::normalize_locale(&l).context("locale looks like en_US or id_ID"))
+                .transpose()?
+                .map(|l| match_locale(&l, &p.supported_locales));
+            if json {
+                return print_json(&p);
+            }
+            let locales: Vec<String> = match &only {
+                Some(l) => vec![l.clone()],
+                None => {
+                    let mut ls = p.supported_locales.clone();
+                    for per in p.fields.values() {
+                        for l in per.keys() {
+                            if !ls.contains(l) {
+                                ls.push(l.clone());
+                            }
+                        }
+                    }
+                    ls
+                }
+            };
+            for l in locales {
+                let primary = if p.primary_locale.as_deref() == Some(&l) {
+                    " (primary)"
+                } else {
+                    ""
+                };
+                println!("[{l}]{primary}");
+                let get = |f: &str| {
+                    p.fields
+                        .get(f)
+                        .and_then(|m| m.get(&l))
+                        .cloned()
+                        .unwrap_or_default()
+                };
+                println!("  Name:     {} {}", get("firstName"), get("lastName"));
+                println!("  Headline: {}", get("headline"));
+                let summary = get("summary");
+                if !summary.is_empty() {
+                    println!("  About:\n    {}", summary.replace('\n', "\n    "));
+                }
+                println!();
+            }
+            Ok(())
+        }
+        MeCmd::Locales => {
+            let p = me::fetch_profile(&v, &my_public_id(&v)?)?;
+            if json {
+                return print_json(&serde_json::json!({
+                    "primary": p.primary_locale, "supported": p.supported_locales }));
+            }
+            for l in &p.supported_locales {
+                let mark = if p.primary_locale.as_deref() == Some(l) {
+                    " (primary)"
+                } else {
+                    ""
+                };
+                println!("{l}{mark}");
+            }
+            Ok(())
+        }
+        MeCmd::Update {
+            locale,
+            first_name,
+            last_name,
+            headline,
+            summary,
+            summary_file,
+            force,
+            dry_run,
+        } => {
+            let wanted = util::normalize_locale(&locale)
+                .with_context(|| format!("'{locale}' is not a locale like en_US or id_ID"))?;
+            let summary = match summary_file {
+                Some(f) => Some(
+                    std::fs::read_to_string(&f)
+                        .with_context(|| format!("reading {}", f.display()))?,
+                ),
+                None => summary,
+            };
+            let mut changes: Vec<(&str, String)> = Vec::new();
+            for (field, val) in [
+                ("firstName", first_name),
+                ("lastName", last_name),
+                ("headline", headline),
+                ("summary", summary),
+            ] {
+                if let Some(val) = val {
+                    changes.push((field, val.trim().to_string()));
+                }
+            }
+            if changes.is_empty() {
+                bail!("nothing to change: pass --first-name, --last-name, --headline, --summary or --summary-file");
+            }
+            if let Some((_, h)) = changes.iter().find(|(f, _)| *f == "headline") {
+                if h.chars().count() > 220 {
+                    bail!(
+                        "headline is {} characters; LinkedIn allows 220",
+                        h.chars().count()
+                    );
+                }
+            }
+            if let Some((_, s)) = changes.iter().find(|(f, _)| *f == "summary") {
+                if s.chars().count() > 2600 {
+                    bail!(
+                        "summary is {} characters; LinkedIn allows 2600",
+                        s.chars().count()
+                    );
+                }
+            }
+            let p = me::fetch_profile(&v, &my_public_id(&v)?)?;
+            let loc = match_locale(&wanted, &p.supported_locales);
+            if !p.supported_locales.contains(&loc) && !force {
+                bail!(
+                    "your profile has no {loc} version (it has: {}). Create it once on linkedin.com \
+                     (Profile → \"Add profile in another language\"), or pass --force to try anyway",
+                    p.supported_locales.join(", ")
+                );
+            }
+            let patch = me::build_patch(&p, &loc, &changes);
+            v.dry_run = dry_run;
+            me::update(&v, &p, &patch)?;
+            if !dry_run {
+                let names: Vec<&str> = changes.iter().map(|(f, _)| *f).collect();
+                println!("Updated {} for {loc}.", names.join(", "));
+            }
+            Ok(())
+        }
+    }
+}
+
+// ---------------------------------------------------------------- posts
+
+fn post_cmd(mut v: Voyager, json: bool, c: PostCmd) -> Result<()> {
+    match c {
+        PostCmd::Comment {
+            post,
+            text,
+            dry_run,
+        } => {
+            let urn = posts::parse_post_urn(&post)?;
+            v.dry_run = dry_run;
+            posts::comment(&v, &urn, &text)?;
+            if !dry_run {
+                println!("Commented on {urn} as {}.", who(&v));
+            }
+            Ok(())
+        }
+        PostCmd::Comments { post, limit } => {
+            let urn = posts::parse_post_urn(&post)?;
+            let list = posts::comments(&v, &urn, limit)?;
+            if json {
+                return print_json(&list);
+            }
+            if list.is_empty() {
+                println!("No comments.");
+            }
+            for c in list {
+                let at = c.at.map(fmt_ms).unwrap_or_default();
+                println!("{}  {at}\n  {}\n", c.author, c.text.replace('\n', "\n  "));
+            }
+            Ok(())
+        }
+        PostCmd::React {
+            post,
+            reaction,
+            dry_run,
+        } => {
+            let urn = posts::parse_post_urn(&post)?;
+            let r = reaction.to_ascii_uppercase();
+            if !posts::REACTIONS.contains(&r.as_str()) {
+                bail!("reaction must be one of {}", posts::REACTIONS.join(", "));
+            }
+            v.dry_run = dry_run;
+            posts::react(&v, &urn, &r)?;
+            if !dry_run {
+                println!("Reacted {r} to {urn} as {}.", who(&v));
+            }
+            Ok(())
+        }
+    }
+}
+
+fn who(v: &Voyager) -> String {
+    let p = v.profile();
+    match &p.display_name {
+        Some(n) => format!("{n} ({})", p.name),
+        None => p.name.clone(),
+    }
+}
+
+// ---------------------------------------------------------------- messages
+
+fn print_conversations(convs: &[messages::Conversation]) {
+    for c in convs {
+        let unread = if c.unread > 0 {
+            format!(" [{} unread]", c.unread)
+        } else {
+            String::new()
+        };
+        let at = c.last_activity.map(fmt_ms).unwrap_or_default();
+        let who = if c.participants.is_empty() {
+            "(unknown)".to_string()
+        } else {
+            c.participants.join(", ")
+        };
+        println!("{who}{unread}  {at}");
+        if let Some(t) = &c.last_text {
+            let t = html::squash(t);
+            let short: String = t.chars().take(100).collect();
+            let ell = if t.chars().count() > 100 { "…" } else { "" };
+            match &c.last_from {
+                Some(f) => println!("  {f}: {short}{ell}"),
+                None => println!("  {short}{ell}"),
+            }
+        }
+        println!("  id: {}", c.id);
+    }
+}
+
+fn msg_cmd(store: &Store, pick: Option<&str>, json: bool, c: MsgCmd) -> Result<()> {
+    match c {
+        MsgCmd::List {
+            limit,
+            unread,
+            all_profiles,
+        } => {
+            let profiles = if all_profiles {
+                store.list()?
+            } else {
+                vec![store.resolve(pick)?]
+            };
+            if profiles.is_empty() {
+                bail!("no profiles yet. Add one with `lugh profile add <name>`");
+            }
+            let mut out = serde_json::Map::new();
+            let many = profiles.len() > 1;
+            let mut failed = 0;
+            for p in profiles {
+                let name = p.name.clone();
+                let mut convs = match messages::list(&Voyager::new(p)) {
+                    Ok(c) => c,
+                    Err(e) if many => {
+                        failed += 1;
+                        eprintln!("{name}: {e:#}");
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                };
+                if unread {
+                    convs.retain(|c| c.unread > 0);
+                }
+                convs.truncate(limit);
+                if json {
+                    out.insert(name, serde_json::to_value(&convs)?);
+                    continue;
+                }
+                if many {
+                    println!("== {name} ==");
+                }
+                if convs.is_empty() {
+                    println!(
+                        "{}",
+                        if unread {
+                            "No unread messages."
+                        } else {
+                            "No conversations."
+                        }
+                    );
+                }
+                print_conversations(&convs);
+                if many {
+                    println!();
+                }
+            }
+            if json {
+                if many {
+                    print_json(&out)?;
+                } else if let Some((_, v)) = out.into_iter().next() {
+                    print_json(&v)?;
+                }
+            }
+            if failed > 0 {
+                bail!("{failed} profile(s) could not be read");
+            }
+            Ok(())
+        }
+        MsgCmd::Show {
+            conversation,
+            limit,
+        } => {
+            let v = Voyager::new(store.resolve(pick)?);
+            let mut msgs = messages::thread(&v, &conversation)?;
+            if msgs.len() > limit {
+                msgs.drain(..msgs.len() - limit);
+            }
+            if json {
+                return print_json(&msgs);
+            }
+            for m in msgs {
+                println!("{}  {}", m.from, m.at.map(fmt_ms).unwrap_or_default());
+                println!("  {}\n", m.text.replace('\n', "\n  "));
+            }
+            Ok(())
+        }
+        MsgCmd::Send {
+            conversation,
+            to,
+            text,
+            dry_run,
+        } => {
+            let mut v = Voyager::new(store.resolve(pick)?);
+            v.dry_run = dry_run;
+            match (conversation, to) {
+                (Some(c), _) => messages::send(&v, &c, &text)?,
+                (None, Some(t)) => messages::send_to(&v, &t, &text)?,
+                (None, None) => bail!("give a conversation id or --to <person>"),
+            }
+            if !dry_run {
+                println!("Sent as {}.", who(&v));
+            }
+            Ok(())
+        }
+        MsgCmd::MarkRead { conversation } => {
+            let v = Voyager::new(store.resolve(pick)?);
+            messages::mark_read(&v, &conversation)?;
+            println!("Marked as read.");
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn cli_is_well_formed() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn posted_ranges() {
+        assert_eq!(parse_posted("24h").unwrap(), 86_400);
+        assert_eq!(parse_posted("week").unwrap(), 604_800);
+        assert_eq!(parse_posted("3600").unwrap(), 3600);
+        assert!(parse_posted("soon").is_err());
+    }
+
+    #[test]
+    fn indonesian_legacy_code() {
+        let sup = vec!["en_US".to_string(), "in_ID".to_string()];
+        assert_eq!(match_locale("id_ID", &sup), "in_ID");
+        assert_eq!(match_locale("en_US", &sup), "en_US");
+        assert_eq!(match_locale("ja_JP", &sup), "ja_JP");
+    }
+
+    #[test]
+    fn levels_map_to_linkedin_codes() {
+        let a = SearchArgs::parse_from_args(&[
+            "x",
+            "--level",
+            "entry",
+            "--level",
+            "executive",
+            "--type",
+            "contract",
+            "--remote",
+        ]);
+        let q = search_query(&a).unwrap();
+        assert_eq!(q.experience, vec![2, 6]);
+        assert_eq!(q.job_type, vec!['C']);
+        assert_eq!(q.workplace, vec![2]);
+    }
+
+    impl SearchArgs {
+        fn parse_from_args(args: &[&str]) -> Self {
+            #[derive(Parser)]
+            struct W {
+                #[command(flatten)]
+                a: SearchArgs,
+            }
+            W::parse_from(args).a
+        }
+    }
+}

@@ -1,0 +1,163 @@
+# lugh
+
+LinkedIn from the terminal. A small Rust binary (~5 MB, no browser, no runtime).
+
+- **Profiles**: sign in several LinkedIn accounts and use any of them at the same time
+- **Jobs**: search by keywords, location and description, read postings, get the link to apply
+- **Resume**: upload a resume to your account
+- **Profile i18n**: edit name, headline and About for each language your profile is published in
+- **Posts**: comment on and react to other people's posts
+- **Messages**: read your inbox (across all accounts at once), read threads, reply
+
+> lugh is not affiliated with or endorsed by LinkedIn. Except for job search, it uses
+> LinkedIn's internal web API with your own session cookies, as the LinkedIn website does.
+> Automating your account may break LinkedIn's User Agreement and can get the account
+> restricted. Use it for your own accounts, at a human pace. See [Caveats](#caveats).
+
+## Install
+
+```sh
+brew install jovanfrandika/tap/lugh      # once a release is published
+# or
+cargo install --git https://github.com/jovanfrandika/lugh
+```
+
+## Profiles: many accounts at once
+
+lugh signs in with your browser's session cookies. It never sees your password, so 2FA
+and login challenges are not an issue.
+
+1. Sign in to linkedin.com as the account. Use a separate private window, or a separate
+   browser profile, for each account.
+2. Open DevTools → Application (Storage) → Cookies → `https://www.linkedin.com`.
+3. Copy `li_at` and `JSESSIONID`.
+
+```sh
+lugh profile add work          # prompts for both cookies (input hidden)
+lugh profile add personal
+lugh profile list              # * marks the default
+lugh profile use personal      # change the default
+lugh profile status --all      # are all sessions still signed in?
+lugh profile remove work
+```
+
+Every command takes `-p/--profile <name>`, or the `LUGH_PROFILE` environment variable,
+so two terminals can act as two accounts at the same time:
+
+```sh
+lugh -p work messages list
+LUGH_PROFILE=personal lugh me whoami
+lugh messages list --all-profiles     # one inbox view for every account
+```
+
+Cookies are stored in `~/Library/Application Support/lugh` (macOS),
+`~/.config/lugh` (Linux) or `%APPDATA%\lugh` (Windows). Set `LUGH_HOME` to use another
+folder. The files are readable only by you (mode 0600). Signing out on linkedin.com
+invalidates the cookies; run `lugh profile add <name>` again to refresh them.
+
+## Jobs
+
+Search uses LinkedIn's public job pages, so it works with no profile at all.
+
+```sh
+lugh jobs search rust engineer -l "Jakarta, Indonesia"
+lugh jobs search backend -l Singapore --remote --hybrid --posted week --recent -n 10
+lugh jobs search data --level entry --level associate --type full-time --easy-apply
+# filter on the job description itself (all --desc-has must match, no --desc-not may)
+lugh jobs search backend -l Indonesia --desc-has golang --desc-has kubernetes --desc-not php
+
+lugh jobs show 4488519893                 # full description, criteria, apply link
+lugh jobs show "https://www.linkedin.com/jobs/view/senior-rust-engineer-4488519893"
+lugh jobs apply 4488519893                # print the apply link and open it in the browser
+lugh jobs apply 4488519893 --no-open
+```
+
+Filters: `--posted 24h|week|month|<seconds>`, `--remote`, `--hybrid`, `--onsite`,
+`--level internship|entry|associate|mid-senior|director|executive`,
+`--type full-time|part-time|contract|temporary|internship|volunteer|other`,
+`--easy-apply`, `--distance <miles>`, `--recent`, `-n <count>`.
+
+When a profile is signed in, `show` and `apply` also look up the company's own
+application URL for jobs that are applied for off LinkedIn. Without one you get the
+LinkedIn posting, which forwards you to it. Easy Apply jobs open on LinkedIn.
+
+## Resume
+
+```sh
+lugh resume upload ~/cv.pdf --dry-run     # see what would be sent
+lugh resume upload ~/cv.pdf               # .pdf/.doc/.docx, max 2 MB
+lugh resume list                          # what lugh uploaded for this profile
+```
+
+## Your profile, per language
+
+LinkedIn keeps a separate name, headline and About for each language your profile is
+published in. lugh changes one language at a time and leaves the others untouched.
+
+```sh
+lugh me whoami
+lugh me locales                           # e.g. en_US (primary), in_ID
+lugh me show                              # every language
+lugh me show --locale id_ID
+lugh me update --locale en_US --headline "Rust engineer · distributed systems"
+lugh me update --locale id_ID --headline "Insinyur Rust" --summary-file about.id.md
+lugh me update --locale ja_JP --first-name 太郎 --last-name 山田 --dry-run
+```
+
+Locales are written like `en_US`, `id-ID`, `pt_BR`. LinkedIn's legacy codes
+(`in_ID` for Indonesian, `iw_IL` for Hebrew) are matched automatically. To add a new
+language, create it once on linkedin.com (Profile → "Add profile in another language"),
+or pass `--force`.
+
+## Posts: comment and react
+
+```sh
+lugh post comment https://www.linkedin.com/posts/jane_rust-activity-7123456789-AbCd "Congrats, well deserved!"
+lugh post comment urn:li:activity:7123456789 "Great write-up" --dry-run
+lugh post react 7123456789 --as PRAISE    # LIKE PRAISE APPRECIATION EMPATHY INTEREST ENTERTAINMENT
+lugh post comments 7123456789
+```
+
+## Messages
+
+```sh
+lugh messages list                        # alias: lugh msg ls
+lugh messages list --unread --all-profiles
+lugh messages show 2-YWJjZGVm             # id from `list`
+lugh messages send 2-YWJjZGVm -t "Thanks, talk tomorrow!"
+lugh messages send --to jane-doe -t "Hi Jane!"   # public id or profile URL
+lugh messages mark-read 2-YWJjZGVm
+```
+
+## Scripting
+
+Add `--json` to any command for machine-readable output. When LinkedIn changes an
+endpoint before lugh catches up, `lugh api get <path>` and
+`lugh api post <path> --data '{…}'` call `/voyager/api/<path>` directly as the selected
+profile. `LUGH_DEBUG=1` prints every request URL.
+
+## Caveats
+
+- Job search, job details and apply links are tested against live LinkedIn.
+- Sign-in checks, messages, comments, reactions, profile updates and resume upload use
+  LinkedIn's undocumented internal API. LinkedIn changes it without notice. Messaging,
+  sign-in and reactions follow endpoints used by other open-source clients. Profile
+  editing, commenting and resume upload are best-effort. Try them with `--dry-run`
+  first, and open an issue with the `LUGH_DEBUG=1` output if one fails.
+- Be gentle: LinkedIn rate-limits and may restrict accounts that act like bots. lugh
+  backs off on HTTP 429 and spaces out description checks.
+
+## Development
+
+```sh
+cargo test
+cargo clippy --all-targets -- -D warnings
+```
+
+Releases: push a `vX.Y.Z` tag. CI builds macOS, Linux and Windows binaries, publishes a
+GitHub release and updates the formula in `jovanfrandika/homebrew-tap` (needs the
+`HOMEBREW_TAP_DEPLOY_KEY` secret).
+
+## License
+
+MIT
