@@ -37,6 +37,7 @@ lugh profile add work          # prompts for both cookies (input hidden)
 lugh profile add personal
 lugh profile list              # * marks the default
 lugh profile use personal      # change the default
+lugh profile location "Tokyo, Japan"   # default for `jobs search` on this profile
 lugh profile status --all      # are all sessions still signed in?
 lugh profile remove work
 ```
@@ -63,6 +64,7 @@ Search uses LinkedIn's public job pages, so it works with no profile at all.
 lugh jobs search rust engineer -l "Jakarta, Indonesia"
 lugh jobs search backend -l Singapore --remote --hybrid --posted week --recent -n 10
 lugh jobs search data --level entry --level associate --type full-time --easy-apply
+lugh jobs search engineer -c apple -l "Tokyo, Japan"    # only jobs at Apple
 # filter on the job description itself (all --desc-has must match, no --desc-not may)
 lugh jobs search backend -l Indonesia --desc-has golang --desc-has kubernetes --desc-not php
 
@@ -71,6 +73,17 @@ lugh jobs show "https://www.linkedin.com/jobs/view/senior-rust-engineer-44885198
 lugh jobs apply 4488519893                # print the apply link and open it in the browser
 lugh jobs apply 4488519893 --no-open
 ```
+
+Put the place in `-l`. Keywords are matched against the whole posting, so
+`lugh jobs search apple tokyo japan` finds Apple jobs anywhere that mention Tokyo. lugh
+spots a trailing place name like that and suggests the `-l` form. To skip typing it,
+set a default with `export LUGH_LOCATION="Tokyo, Japan"` or
+`lugh profile location "Tokyo, Japan"` (per profile; `-l` still overrides).
+
+`-c/--company` keeps only jobs whose company name contains that word (whole words:
+`apple` matches "Apple Japan" but not "Pineapple Labs"). The same posting listed under
+several ids or locations is shown once. If LinkedIn starts rate-limiting part-way
+through, lugh retries with backoff, then shows what it already found with a warning.
 
 Filters: `--posted 24h|week|month|<seconds>`, `--remote`, `--hybrid`, `--onsite`,
 `--level internship|entry|associate|mid-senior|director|executive`,

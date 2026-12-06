@@ -29,6 +29,9 @@ pub struct Profile {
     /// Member id, the `ACoAA…` part of `urn:li:fsd_profile:ACoAA…`.
     #[serde(default)]
     pub member_id: Option<String>,
+    /// Default location for `lugh jobs search`.
+    #[serde(default)]
+    pub location: Option<String>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -216,6 +219,7 @@ mod tests {
             display_name: None,
             public_id: None,
             member_id: None,
+            location: None,
         }
     }
 

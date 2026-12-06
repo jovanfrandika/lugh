@@ -3,6 +3,7 @@ mod html;
 mod jobs;
 mod me;
 mod messages;
+mod places;
 mod posts;
 mod resume;
 mod store;
@@ -81,6 +82,14 @@ enum ProfileCmd {
     /// Forget a profile and its cookies
     #[command(alias = "rm", alias = "logout")]
     Remove { name: String },
+    /// Set or show the default job-search location for the selected profile
+    Location {
+        /// e.g. "Tokyo, Japan"; omit to show the current one
+        location: Option<String>,
+        /// Remove the default location
+        #[arg(long, conflicts_with = "location")]
+        clear: bool,
+    },
     /// Check that sessions are still signed in
     Status {
         /// Check every profile, not just the selected one
@@ -114,9 +123,13 @@ enum JobType {
 struct SearchArgs {
     /// Keywords: title, skills, company… (matched against the whole posting)
     keywords: Vec<String>,
-    /// City, region or country, e.g. "Jakarta, Indonesia"
-    #[arg(short, long)]
+    /// City, region or country, e.g. "Jakarta, Indonesia". Defaults to
+    /// $LUGH_LOCATION, then the profile's `lugh profile location`
+    #[arg(short, long, env = "LUGH_LOCATION")]
     location: Option<String>,
+    /// Only jobs at this company (whole-word match on the company name)
+    #[arg(short, long)]
+    company: Option<String>,
     /// Posted within: 24h, week, month, or a number of seconds
     #[arg(long)]
     posted: Option<String>,
@@ -379,6 +392,7 @@ fn profile_cmd(store: &Store, pick: Option<&str>, json: bool, c: ProfileCmd) -> 
                 display_name: None,
                 public_id: None,
                 member_id: None,
+                location: store.get(&name).ok().and_then(|old| old.location),
             };
             if !no_verify {
                 let id = me::whoami(&Voyager::new(p.clone()))?;
@@ -440,6 +454,20 @@ fn profile_cmd(store: &Store, pick: Option<&str>, json: bool, c: ProfileCmd) -> 
         ProfileCmd::Remove { name } => {
             store.remove(&name)?;
             println!("Removed '{name}'.");
+            Ok(())
+        }
+        ProfileCmd::Location { location, clear } => {
+            let mut p = store.resolve(pick)?;
+            if clear || location.is_some() {
+                p.location = location
+                    .map(|l| l.trim().to_string())
+                    .filter(|l| !l.is_empty());
+                store.save(&p)?;
+            }
+            match &p.location {
+                Some(l) => println!("Default job location for '{}': {l}", p.name),
+                None => println!("No default job location for '{}'.", p.name),
+            }
             Ok(())
         }
         ProfileCmd::Status { all } => {
@@ -524,41 +552,103 @@ fn search_query(a: &SearchArgs) -> Result<jobs::SearchQuery> {
 fn jobs_cmd(store: &Store, pick: Option<&str>, json: bool, c: JobsCmd) -> Result<()> {
     match c {
         JobsCmd::Search(a) => {
-            let q = search_query(&a)?;
-            let filtering = !a.desc_has.is_empty() || !a.desc_not.is_empty();
+            let mut q = search_query(&a)?;
+            if q.location.is_none() {
+                if let Some(l) = store.resolve(pick).ok().and_then(|p| p.location) {
+                    eprintln!("Searching in {l} (profile default; change with -l)");
+                    q.location = Some(l);
+                }
+            }
+            if q.location.is_none() {
+                if let Some((loc, rest)) =
+                    q.keywords.as_deref().and_then(places::split_trailing_place)
+                {
+                    let place = q.keywords.as_deref().unwrap_or("")[rest.len()..]
+                        .trim()
+                        .to_string();
+                    eprintln!(
+                        "hint: without -l, \"{place}\" only matches posting text, so results can be anywhere.\n      \
+                         Try: lugh jobs search {rest} -l \"{loc}\""
+                    );
+                }
+            }
+            if let Some(c) = &a.company {
+                // Name the company in the query too, then filter on the company field.
+                q.keywords = Some(match q.keywords.take() {
+                    Some(k) if jobs::norm_words(&k).contains(&jobs::norm_words(c)) => k,
+                    Some(k) => format!("{k} {c}"),
+                    None => c.clone(),
+                });
+            }
+            let filtering_desc = !a.desc_has.is_empty() || !a.desc_not.is_empty();
+            let max_scan = if filtering_desc || a.company.is_some() {
+                (a.limit * 4).clamp(50, 200)
+            } else {
+                usize::MAX
+            };
+            let company = a.company.clone();
+            let outcome = jobs::search(
+                &q,
+                if filtering_desc { max_scan } else { a.limit },
+                max_scan,
+                |c| {
+                    company
+                        .as_deref()
+                        .is_none_or(|w| jobs::company_matches(&c.company, w))
+                },
+            )?;
+            let mut stopped = outcome.stopped;
             let show_progress = !json && std::io::IsTerminal::is_terminal(&std::io::stderr());
-            let cards = if filtering {
-                // Descriptions are only on the detail page: scan a wider pool.
-                let pool = jobs::search(&q, (a.limit * 4).clamp(25, 150))?;
+            let cards = if filtering_desc {
+                // Descriptions are only on the detail page.
                 let mut kept = Vec::new();
-                for (i, card) in pool.into_iter().enumerate() {
+                for (i, card) in outcome.cards.into_iter().enumerate() {
                     if kept.len() >= a.limit {
                         break;
                     }
                     if show_progress {
                         eprint!("\rchecking descriptions… {}", i + 1);
                     }
-                    let d = match jobs::detail(&card.id) {
-                        Ok(d) => d,
-                        Err(e) => {
-                            client::debug(&format!("skipping {}: {e:#}", card.id));
-                            continue;
-                        }
-                    };
-                    if jobs::contains_all(&d.description, &a.desc_has)
-                        && !jobs::contains_any(&d.description, &a.desc_not)
-                    {
-                        kept.push(card);
+                    if i > 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(600));
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(400));
+                    match jobs::detail(&card.id) {
+                        Ok(d) => {
+                            if jobs::contains_all(&d.description, &a.desc_has)
+                                && !jobs::contains_any(&d.description, &a.desc_not)
+                            {
+                                kept.push(card);
+                            }
+                        }
+                        Err(e) if format!("{e:#}").contains("rate-limit") => {
+                            stopped = Some(format!("{e:#}"));
+                            break;
+                        }
+                        Err(e) => client::debug(&format!("skipping {}: {e:#}", card.id)),
+                    }
                 }
                 if show_progress {
                     eprint!("\r\x1b[2K");
                 }
                 kept
             } else {
-                jobs::search(&q, a.limit)?
+                outcome.cards
             };
+            if let Some(why) = &stopped {
+                eprintln!(
+                    "warning: stopped early with {} of {} jobs: {why}\n         Showing what was found; try again in a minute for more.",
+                    cards.len(),
+                    a.limit
+                );
+            }
+            if cards.is_empty() && stopped.is_none() {
+                if let Some(c) = &a.company {
+                    eprintln!(
+                        "No jobs at a company matching \"{c}\" in the first {} results.",
+                        outcome.scanned
+                    );
+                }
+            }
             if json {
                 return print_json(&cards);
             }

@@ -32,15 +32,18 @@ pub fn guest_get(agent: &ureq::Agent, url: &str) -> Result<String> {
         {
             Ok(r) => return Ok(r.into_string()?),
             Err(ureq::Error::Status(429, _)) | Err(ureq::Error::Status(999, _)) if attempt < 4 => {
-                debug(&format!("rate limited, retrying in {wait}s"));
+                eprintln!("LinkedIn is rate-limiting; retrying in {wait}s…");
                 std::thread::sleep(Duration::from_secs(wait));
                 wait *= 2;
+            }
+            Err(ureq::Error::Status(code @ (429 | 999), _)) => {
+                bail!("LinkedIn is rate-limiting guest requests (HTTP {code})")
             }
             Err(ureq::Error::Status(code, _)) => bail!("LinkedIn returned HTTP {code} for {url}"),
             Err(e) => return Err(e.into()),
         }
     }
-    bail!("LinkedIn kept rate-limiting; try again in a minute")
+    bail!("LinkedIn is rate-limiting guest requests; try again in a minute")
 }
 
 pub fn debug(msg: &str) {

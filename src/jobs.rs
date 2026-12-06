@@ -108,24 +108,87 @@ pub fn search_url(q: &SearchQuery, start: usize) -> String {
     )
 }
 
-pub fn search(q: &SearchQuery, limit: usize) -> Result<Vec<JobCard>> {
+pub struct SearchOutcome {
+    pub cards: Vec<JobCard>,
+    /// Why paging stopped early (e.g. rate limited), when some results were already loaded.
+    pub stopped: Option<String>,
+    pub scanned: usize,
+}
+
+/// Page through results, keeping cards that pass `keep`, until `limit` are kept,
+/// `max_scan` cards were looked at, or results run out. Repeat postings (same id,
+/// or same title and company under another id/location) are dropped. An error on
+/// a later page ends the search but keeps what was already found.
+pub fn search(
+    q: &SearchQuery,
+    limit: usize,
+    max_scan: usize,
+    mut keep: impl FnMut(&JobCard) -> bool,
+) -> Result<SearchOutcome> {
     let agent = client::guest_agent();
     let mut out: Vec<JobCard> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     let mut start = 0;
-    while out.len() < limit {
-        let page = parse_search(&guest_get(&agent, &search_url(q, start))?);
+    let mut stopped = None;
+    while out.len() < limit && start < max_scan {
+        if start > 0 {
+            // Spacing pages out avoids most of LinkedIn's guest rate limiting.
+            std::thread::sleep(std::time::Duration::from_millis(1200));
+        }
+        let page = match guest_get(&agent, &search_url(q, start)) {
+            Ok(body) => parse_search(&body),
+            Err(e) if start == 0 => return Err(e),
+            Err(e) => {
+                stopped = Some(format!("{e:#}"));
+                break;
+            }
+        };
         if page.is_empty() {
             break;
         }
         start += page.len();
         for card in page {
-            if !out.iter().any(|c| c.id == card.id) {
+            if !seen.insert(card.id.clone()) || !seen.insert(dedupe_key(&card)) {
+                continue;
+            }
+            if keep(&card) {
                 out.push(card);
             }
         }
     }
     out.truncate(limit);
-    Ok(out)
+    Ok(SearchOutcome {
+        cards: out,
+        stopped,
+        scanned: start,
+    })
+}
+
+fn dedupe_key(c: &JobCard) -> String {
+    format!(
+        "\u{1}{}\u{1}{}",
+        norm_words(&c.title),
+        norm_words(&c.company)
+    )
+}
+
+/// Lowercase, punctuation to spaces, single-spaced.
+pub fn norm_words(s: &str) -> String {
+    s.to_lowercase()
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { ' ' })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Whole-word match of `wanted` inside a company name: "apple" matches
+/// "Apple" and "Apple Japan", but not "Pineapple Labs".
+pub fn company_matches(company: &str, wanted: &str) -> bool {
+    let c = format!(" {} ", norm_words(company));
+    let w = norm_words(wanted);
+    !w.is_empty() && c.contains(&format!(" {w} "))
 }
 
 fn sel(s: &str) -> Selector {
@@ -400,6 +463,32 @@ mod tests {
         assert!(u.contains("f_AL=true"));
         assert!(u.contains("sortBy=DD"));
         assert!(u.ends_with("start=20"));
+    }
+
+    #[test]
+    fn company_filter_is_whole_word() {
+        assert!(company_matches("Apple", "apple"));
+        assert!(company_matches("Apple Japan, Inc.", "Apple"));
+        assert!(company_matches("Dealls – Jobs, CV & Mentoring", "dealls"));
+        assert!(!company_matches("Pineapple Labs", "apple"));
+        assert!(!company_matches("Alpaca", "apple"));
+    }
+
+    #[test]
+    fn duplicate_postings_share_a_key() {
+        let card = |id: &str, loc: &str| JobCard {
+            id: id.into(),
+            title: "Head of Developer Relations - Japan".into(),
+            company: "Apple".into(),
+            location: loc.into(),
+            posted: None,
+            salary: None,
+            url: String::new(),
+        };
+        assert_eq!(
+            dedupe_key(&card("4496274807", "Minato, Tokyo")),
+            dedupe_key(&card("4496295114", "Tokyo, Tokyo"))
+        );
     }
 
     #[test]
