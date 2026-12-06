@@ -9,8 +9,13 @@ use serde_json::{json, Value};
 pub struct Conversation {
     pub id: String,
     pub participants: Vec<String>,
+    /// Headline of the other person, in 1:1 conversations.
+    pub headline: Option<String>,
+    pub group: bool,
+    pub categories: Vec<String>,
     pub unread: u64,
     pub last_activity: Option<i64>,
+    pub url: Option<String>,
     pub last_from: Option<String>,
     pub last_text: Option<String>,
 }
@@ -22,10 +27,36 @@ pub struct Message {
     pub text: String,
 }
 
+/// GraphQL query id the LinkedIn web app uses for the inbox. LinkedIn changes these
+/// when it redeploys; override with LUGH_QUERY_CONVERSATIONS if it stops working.
+const CONVERSATIONS_QUERY: &str = "messengerConversations.0927f00fa97317df0d030beccab4ac6a";
+
 pub fn list(v: &Voyager) -> Result<Vec<Conversation>> {
-    Ok(parse_conversations(
-        &v.get("/messaging/conversations?keyVersion=LEGACY_INBOX")?,
-    ))
+    let me = match &v.profile().member_id {
+        Some(m) => m.clone(),
+        None => crate::me::whoami(v)?.member_id,
+    };
+    let query = std::env::var("LUGH_QUERY_CONVERSATIONS")
+        .unwrap_or_else(|_| CONVERSATIONS_QUERY.to_string());
+    let res = v
+        .get(&format!(
+            "/voyagerMessagingGraphQL/graphql?queryId={query}&variables=(mailboxUrn:{})",
+            urlencoding::encode(&format!("urn:li:fsd_profile:{me}"))
+        ))
+        .map_err(|e| {
+            e.context(
+                "LinkedIn's inbox query failed; its query id may have changed \
+                 (copy the messengerConversations request from DevTools and set LUGH_QUERY_CONVERSATIONS)",
+            )
+        })?;
+    let mut convs = parse_conversations(&res, &me);
+    convs.sort_by_key(|c| std::cmp::Reverse(c.last_activity));
+    Ok(convs)
+}
+
+/// The latest message of a conversation, for previews.
+pub fn last_message(v: &Voyager, id: &str) -> Result<Option<Message>> {
+    Ok(thread(v, id)?.pop())
 }
 
 pub fn thread(v: &Voyager, id: &str) -> Result<Vec<Message>> {
@@ -158,28 +189,88 @@ fn event_text(ev: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
-pub fn parse_conversations(res: &Value) -> Vec<Conversation> {
-    let Some(elements) = res.get("elements").and_then(Value::as_array) else {
+fn text_field(v: &Value, key: &str) -> Option<String> {
+    let x = v.get(key)?;
+    x.as_str()
+        .or_else(|| x.get("text").and_then(Value::as_str))
+        .map(str::to_owned)
+}
+
+/// Conversations from the `messengerConversations` GraphQL reply. `me` is the
+/// signed-in member id, left out of the participant list.
+pub fn parse_conversations(res: &Value, me: &str) -> Vec<Conversation> {
+    let Some(elements) = find(res, "elements").and_then(Value::as_array) else {
         return vec![];
     };
     elements
         .iter()
         .map(|c| {
-            let last = c
-                .get("events")
+            let others: Vec<&Value> = c
+                .get("conversationParticipants")
                 .and_then(Value::as_array)
-                .and_then(|e| e.first());
+                .map(|ps| {
+                    ps.iter()
+                        .filter(|p| {
+                            p.get("hostIdentityUrn")
+                                .and_then(Value::as_str)
+                                .is_none_or(|u| urn_id(u) != me)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let names: Vec<String> = others
+                .iter()
+                .filter_map(|p| {
+                    let t = p.get("participantType")?;
+                    if let Some(m) = t.get("member").filter(|m| !m.is_null()) {
+                        let n = format!(
+                            "{} {}",
+                            text_field(m, "firstName").unwrap_or_default(),
+                            text_field(m, "lastName").unwrap_or_default()
+                        );
+                        return Some(n.trim().to_string()).filter(|n| !n.is_empty());
+                    }
+                    ["organization", "custom", "agent"]
+                        .iter()
+                        .filter_map(|k| t.get(*k).filter(|x| !x.is_null()))
+                        .find_map(|x| text_field(x, "name"))
+                })
+                .collect();
+            let group = c.get("groupChat").and_then(Value::as_bool).unwrap_or(false);
+            let headline = (!group && others.len() == 1)
+                .then(|| {
+                    others[0]
+                        .get("participantType")
+                        .and_then(|t| t.get("member"))
+                        .and_then(|m| text_field(m, "headline"))
+                })
+                .flatten();
             Conversation {
                 id: conversation_id(c.get("entityUrn").and_then(Value::as_str).unwrap_or("")),
-                participants: c
-                    .get("participants")
+                participants: match text_field(c, "title") {
+                    Some(t) if group => vec![t],
+                    _ => names,
+                },
+                headline,
+                group,
+                categories: c
+                    .get("categories")
                     .and_then(Value::as_array)
-                    .map(|ps| ps.iter().filter_map(member_name).collect())
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect()
+                    })
                     .unwrap_or_default(),
                 unread: c.get("unreadCount").and_then(Value::as_u64).unwrap_or(0),
                 last_activity: c.get("lastActivityAt").and_then(Value::as_i64),
-                last_from: last.and_then(|e| e.get("from")).and_then(member_name),
-                last_text: last.and_then(event_text),
+                url: c
+                    .get("conversationUrl")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                last_from: None,
+                last_text: None,
             }
         })
         .collect()
@@ -215,25 +306,41 @@ mod tests {
     }
 
     #[test]
-    fn parses_inbox() {
-        let res = json!({"elements": [{
-            "entityUrn": "urn:li:fs_conversation:2-YWJj",
-            "unreadCount": 2,
-            "lastActivityAt": 1_796_558_580_000_i64,
-            "participants": [member("Ada", "Lovelace")],
-            "events": [{
-                "createdAt": 1_796_558_580_000_i64,
-                "from": member("Ada", "Lovelace"),
-                "eventContent": {"com.linkedin.voyager.messaging.event.MessageEvent": {
-                    "attributedBody": {"text": "Hi there"}}}
-            }]
-        }]});
-        let c = &parse_conversations(&res)[0];
-        assert_eq!(c.id, "2-YWJj");
-        assert_eq!(c.participants, vec!["Ada Lovelace"]);
-        assert_eq!(c.unread, 2);
-        assert_eq!(c.last_from.as_deref(), Some("Ada Lovelace"));
-        assert_eq!(c.last_text.as_deref(), Some("Hi there"));
+    fn parses_graphql_inbox() {
+        let person = |id: &str, first: &str, last: &str, headline: &str| {
+            json!({"hostIdentityUrn": format!("urn:li:fsd_profile:{id}"),
+                   "participantType": {"member": {
+                        "firstName": {"text": first}, "lastName": {"text": last},
+                        "headline": {"text": headline}},
+                     "organization": null}})
+        };
+        let res = json!({"data": {"messengerConversationsBySyncToken": {"elements": [
+            {"entityUrn": "urn:li:msg_conversation:(urn:li:fsd_profile:ME,2-old==)",
+             "lastActivityAt": 1, "unreadCount": 0, "groupChat": false,
+             "categories": ["INBOX", "PRIMARY_INBOX"],
+             "conversationUrl": "https://www.linkedin.com/messaging/thread/2-old==/",
+             "conversationParticipants": [person("ME", "Me", "Self", "x"), person("ADA", "Ada", "Lovelace", "Engineer")]},
+            {"entityUrn": "urn:li:msg_conversation:(urn:li:fsd_profile:ME,2-new==)",
+             "lastActivityAt": 9, "unreadCount": 2, "groupChat": true, "title": "Rust meetup",
+             "categories": ["INBOX"],
+             "conversationParticipants": [person("ME", "Me", "Self", ""), person("A", "A", "", ""), person("B", "B", "", "")]},
+            {"entityUrn": "urn:li:msg_conversation:(urn:li:fsd_profile:ME,2-org==)",
+             "lastActivityAt": 5, "categories": ["INMAIL"],
+             "conversationParticipants": [
+                {"hostIdentityUrn": "urn:li:fsd_company:1",
+                 "participantType": {"member": null, "organization": {"name": {"text": "Acme Corp"}}}}]}
+        ]}}});
+        let c = parse_conversations(&res, "ME");
+        assert_eq!(c[0].id, "2-old==");
+        assert_eq!(c[0].participants, vec!["Ada Lovelace"]);
+        assert_eq!(c[0].headline.as_deref(), Some("Engineer"));
+        assert!(c[0].url.as_deref().unwrap().ends_with("/2-old==/"));
+        assert_eq!(c[1].participants, vec!["Rust meetup"]);
+        assert!(c[1].group);
+        assert_eq!(c[1].unread, 2);
+        assert_eq!(c[1].headline, None);
+        assert_eq!(c[2].participants, vec!["Acme Corp"]);
+        assert_eq!(c[2].categories, vec!["INMAIL"]);
     }
 
     #[test]

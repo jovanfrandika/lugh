@@ -290,6 +290,9 @@ enum MsgCmd {
         /// Check the inbox of every profile
         #[arg(long)]
         all_profiles: bool,
+        /// Also fetch each conversation's latest message (one request each)
+        #[arg(long)]
+        preview: bool,
     },
     /// Read a conversation
     #[command(alias = "read")]
@@ -1190,7 +1193,18 @@ fn print_conversations(convs: &[messages::Conversation]) {
         } else {
             c.participants.join(", ")
         };
-        println!("{who}{unread}  {at}");
+        let tag = if c.categories.iter().any(|x| x == "INMAIL") {
+            " [InMail]"
+        } else if c.group {
+            " [group]"
+        } else {
+            ""
+        };
+        println!("{who}{tag}{unread}  {at}");
+        if let Some(h) = &c.headline {
+            let h: String = h.chars().take(100).collect();
+            println!("  {h}");
+        }
         if let Some(t) = &c.last_text {
             let t = html::squash(t);
             let short: String = t.chars().take(100).collect();
@@ -1202,6 +1216,9 @@ fn print_conversations(convs: &[messages::Conversation]) {
         }
         println!("  id: {}", c.id);
     }
+    if !convs.is_empty() {
+        println!("\nRead: lugh messages show <id>   Reply: lugh messages send <id> -t \"…\"");
+    }
 }
 
 fn msg_cmd(store: &Store, pick: Option<&str>, json: bool, c: MsgCmd) -> Result<()> {
@@ -1210,6 +1227,7 @@ fn msg_cmd(store: &Store, pick: Option<&str>, json: bool, c: MsgCmd) -> Result<(
             limit,
             unread,
             all_profiles,
+            preview,
         } => {
             let profiles = if all_profiles {
                 store.list()?
@@ -1224,7 +1242,8 @@ fn msg_cmd(store: &Store, pick: Option<&str>, json: bool, c: MsgCmd) -> Result<(
             let mut failed = 0;
             for p in profiles {
                 let name = p.name.clone();
-                let mut convs = match messages::list(&Voyager::new(p)) {
+                let v = Voyager::new(p);
+                let mut convs = match messages::list(&v) {
                     Ok(c) => c,
                     Err(e) if many => {
                         failed += 1;
@@ -1237,6 +1256,21 @@ fn msg_cmd(store: &Store, pick: Option<&str>, json: bool, c: MsgCmd) -> Result<(
                     convs.retain(|c| c.unread > 0);
                 }
                 convs.truncate(limit);
+                if preview {
+                    for (i, c) in convs.iter_mut().enumerate() {
+                        if i > 0 {
+                            std::thread::sleep(std::time::Duration::from_millis(500));
+                        }
+                        match messages::last_message(&v, &c.id) {
+                            Ok(Some(m)) => {
+                                c.last_from = Some(m.from);
+                                c.last_text = Some(m.text);
+                            }
+                            Ok(None) => {}
+                            Err(e) => client::debug(&format!("preview {}: {e:#}", c.id)),
+                        }
+                    }
+                }
                 if json {
                     out.insert(name, serde_json::to_value(&convs)?);
                     continue;

@@ -144,6 +144,7 @@ lugh post comments 7123456789
 
 ```sh
 lugh messages list                        # alias: lugh msg ls
+lugh messages list --preview              # also fetch each conversation's latest message
 lugh messages list --unread --all-profiles
 lugh messages show 2-YWJjZGVm             # id from `list`
 lugh messages send 2-YWJjZGVm -t "Thanks, talk tomorrow!"
@@ -167,6 +168,10 @@ Add `--json` to any command for machine-readable output. When LinkedIn changes a
 endpoint before lugh catches up, `lugh api get <path>` and
 `lugh api post <path> --data '{…}'` call `/voyager/api/<path>` directly as the selected
 profile. `LUGH_DEBUG=1` prints every request URL.
+
+The inbox uses the LinkedIn web app's GraphQL query id, which LinkedIn changes from time
+to time. If `messages list` starts failing, copy the `messengerConversations` request
+from DevTools → Network and set `LUGH_QUERY_CONVERSATIONS` to its `queryId` value.
 
 ## Caveats
 
