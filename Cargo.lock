@@ -500,6 +500,7 @@ dependencies = [
  "clap",
  "dirs",
  "ego-tree",
+ "libc",
  "rpassword",
  "scraper",
  "serde",

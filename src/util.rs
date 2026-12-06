@@ -1,7 +1,32 @@
 use anyhow::{Context, Result};
 
-/// Unix milliseconds → `YYYY-MM-DD HH:MM` (UTC).
+/// Unix milliseconds → `YYYY-MM-DD HH:MM` in the local time zone. Where the
+/// zone can't be read (non-Unix), falls back to UTC and says so.
 pub fn fmt_ms(ms: i64) -> String {
+    match local_offset_secs(ms.div_euclid(1000)) {
+        Some(off) => fmt_ms_utc(ms + off * 1000),
+        None => format!("{} UTC", fmt_ms_utc(ms)),
+    }
+}
+
+/// The local zone's offset from UTC at `secs` (Unix time), DST included.
+#[cfg(unix)]
+fn local_offset_secs(secs: i64) -> Option<i64> {
+    let t = secs as libc::time_t;
+    // SAFETY: localtime_r writes only into the zeroed `tm` we pass and is thread-safe.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    let ok = unsafe { !libc::localtime_r(&t, &mut tm).is_null() };
+    #[allow(clippy::unnecessary_cast)] // c_long is i32 on 32-bit targets
+    ok.then_some(tm.tm_gmtoff as i64)
+}
+
+#[cfg(not(unix))]
+fn local_offset_secs(_secs: i64) -> Option<i64> {
+    None
+}
+
+/// Unix milliseconds → `YYYY-MM-DD HH:MM` (UTC).
+pub fn fmt_ms_utc(ms: i64) -> String {
     let secs = ms.div_euclid(1000);
     let days = secs.div_euclid(86_400);
     let tod = secs.rem_euclid(86_400);
@@ -74,9 +99,21 @@ mod tests {
 
     #[test]
     fn formats_epoch_millis() {
-        assert_eq!(fmt_ms(0), "1970-01-01 00:00");
-        assert_eq!(fmt_ms(1_796_558_580_000), "2026-12-06 12:03");
-        assert_eq!(fmt_ms(951_782_400_000), "2000-02-29 00:00");
+        assert_eq!(fmt_ms_utc(0), "1970-01-01 00:00");
+        assert_eq!(fmt_ms_utc(1_796_558_580_000), "2026-12-06 12:03");
+        assert_eq!(fmt_ms_utc(951_782_400_000), "2000-02-29 00:00");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_time_follows_tz() {
+        // Each test binary runs in one process; TZ is read by localtime_r via tzset.
+        std::env::set_var("TZ", "Asia/Tokyo");
+        unsafe extern "C" {
+            fn tzset();
+        }
+        unsafe { tzset() };
+        assert_eq!(fmt_ms(1_796_558_580_000), "2026-12-06 21:03");
     }
 
     #[test]
