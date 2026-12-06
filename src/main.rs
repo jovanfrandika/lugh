@@ -39,8 +39,7 @@ enum Cmd {
     #[command(subcommand)]
     Profile(ProfileCmd),
     /// Search jobs, read them, and get the link to apply
-    #[command(subcommand)]
-    Jobs(JobsCmd),
+    Jobs(JobsArgs),
     /// Upload your resume
     #[command(subcommand)]
     Resume(ResumeCmd),
@@ -163,6 +162,15 @@ struct SearchArgs {
     /// Number of jobs to show
     #[arg(short = 'n', long, default_value_t = 25)]
     limit: usize,
+}
+
+#[derive(Args)]
+struct JobsArgs {
+    /// Use LinkedIn's signed-out job pages even when a profile is signed in
+    #[arg(long, global = true)]
+    guest: bool,
+    #[command(subcommand)]
+    cmd: JobsCmd,
 }
 
 #[derive(Subcommand)]
@@ -325,7 +333,17 @@ fn run(cli: Cli) -> Result<()> {
     let session = || -> Result<Voyager> { Ok(Voyager::new(store.resolve(pick)?)) };
     match cli.cmd {
         Cmd::Profile(c) => profile_cmd(&store, pick, cli.json, c),
-        Cmd::Jobs(c) => jobs_cmd(&store, pick, cli.json, c),
+        Cmd::Jobs(j) => {
+            // An explicit --profile must exist; otherwise use the default if there is one.
+            let signed = if j.guest {
+                None
+            } else if pick.is_some() {
+                Some(Voyager::new(store.resolve(pick)?))
+            } else {
+                store.resolve(None).ok().map(Voyager::new)
+            };
+            jobs_cmd(&store, pick, &jobs::Jobs::new(signed), cli.json, j.cmd)
+        }
         Cmd::Resume(c) => resume_cmd(&store, session()?, cli.json, c),
         Cmd::Me(c) => me_cmd(session()?, cli.json, c),
         Cmd::Post(c) => post_cmd(session()?, cli.json, c),
@@ -549,7 +567,13 @@ fn search_query(a: &SearchArgs) -> Result<jobs::SearchQuery> {
     })
 }
 
-fn jobs_cmd(store: &Store, pick: Option<&str>, json: bool, c: JobsCmd) -> Result<()> {
+fn jobs_cmd(
+    store: &Store,
+    pick: Option<&str>,
+    client: &jobs::Jobs,
+    json: bool,
+    c: JobsCmd,
+) -> Result<()> {
     match c {
         JobsCmd::Search(a) => {
             let mut q = search_query(&a)?;
@@ -587,7 +611,7 @@ fn jobs_cmd(store: &Store, pick: Option<&str>, json: bool, c: JobsCmd) -> Result
                 usize::MAX
             };
             let company = a.company.clone();
-            let outcome = jobs::search(
+            let outcome = client.search(
                 &q,
                 if filtering_desc { max_scan } else { a.limit },
                 max_scan,
@@ -612,7 +636,7 @@ fn jobs_cmd(store: &Store, pick: Option<&str>, json: bool, c: JobsCmd) -> Result
                     if i > 0 {
                         std::thread::sleep(std::time::Duration::from_millis(600));
                     }
-                    match jobs::detail(&card.id) {
+                    match client.detail(&card.id) {
                         Ok(d) => {
                             if jobs::contains_all(&d.description, &a.desc_has)
                                 && !jobs::contains_any(&d.description, &a.desc_not)
@@ -677,8 +701,8 @@ fn jobs_cmd(store: &Store, pick: Option<&str>, json: bool, c: JobsCmd) -> Result
             Ok(())
         }
         JobsCmd::Show { job } => {
-            let d = jobs::detail(&job)?;
-            let external = signed_in_apply_url(store, pick, &d.id);
+            let d = client.detail(&job)?;
+            let external = d.apply_url.clone();
             if json {
                 let mut v = serde_json::to_value(&d)?;
                 v["apply_url"] =
@@ -702,7 +726,7 @@ fn jobs_cmd(store: &Store, pick: Option<&str>, json: bool, c: JobsCmd) -> Result
         }
         JobsCmd::Apply { job, no_open } => {
             let id = jobs::parse_job_id(&job)?;
-            let external = signed_in_apply_url(store, pick, &id);
+            let external = client.apply_url(&id);
             let link = external.unwrap_or_else(|| jobs::view_url(&id));
             if json {
                 return print_json(&serde_json::json!({ "id": id, "apply_url": link }));
@@ -712,18 +736,6 @@ fn jobs_cmd(store: &Store, pick: Option<&str>, json: bool, c: JobsCmd) -> Result
                 util::open_in_browser(&link)?;
             }
             Ok(())
-        }
-    }
-}
-
-/// The company's application URL, if a profile is signed in and the job is off-site.
-fn signed_in_apply_url(store: &Store, pick: Option<&str>, id: &str) -> Option<String> {
-    let p = store.resolve(pick).ok()?;
-    match jobs::apply_url(&Voyager::new(p), id) {
-        Ok(u) => u,
-        Err(e) => {
-            client::debug(&format!("apply url lookup failed: {e:#}"));
-            None
         }
     }
 }

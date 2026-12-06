@@ -1,10 +1,11 @@
 //! Job search and job details.
 //!
-//! Search and details use LinkedIn's public (signed-out) job pages, so they
-//! work without any profile. When a profile is available, `apply_url` also asks
-//! the signed-in API for the company's own application URL.
+//! With a signed-in profile, search and details use LinkedIn's signed-in API,
+//! which is rate-limited per account and also returns the company's own apply
+//! URL. Without one, or when that session fails, they use the public
+//! (signed-out) job pages, which LinkedIn rate-limits per IP.
 
-use crate::client::{self, find, find_str, guest_get, Voyager};
+use crate::client::{self, find, find_str, guest_get, Accept, Voyager};
 use crate::html;
 use anyhow::{bail, Result};
 use scraper::{Html, Selector};
@@ -50,6 +51,8 @@ pub struct JobDetail {
     /// "offsite" (company site), "easy_apply" (on LinkedIn) or "unknown".
     pub apply_kind: String,
     pub url: String,
+    /// The company's own application URL (signed-in only, off-LinkedIn jobs).
+    pub apply_url: Option<String>,
     pub description: String,
 }
 
@@ -115,52 +118,411 @@ pub struct SearchOutcome {
     pub scanned: usize,
 }
 
-/// Page through results, keeping cards that pass `keep`, until `limit` are kept,
-/// `max_scan` cards were looked at, or results run out. Repeat postings (same id,
-/// or same title and company under another id/location) are dropped. An error on
-/// a later page ends the search but keeps what was already found.
-pub fn search(
-    q: &SearchQuery,
-    limit: usize,
-    max_scan: usize,
-    mut keep: impl FnMut(&JobCard) -> bool,
-) -> Result<SearchOutcome> {
-    let agent = client::guest_agent();
-    let mut out: Vec<JobCard> = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    let mut start = 0;
-    let mut stopped = None;
-    while out.len() < limit && start < max_scan {
-        if start > 0 {
-            // Spacing pages out avoids most of LinkedIn's guest rate limiting.
-            std::thread::sleep(std::time::Duration::from_millis(1200));
+/// Job search and details, signed in when possible.
+pub struct Jobs {
+    signed: std::cell::RefCell<Option<Voyager>>,
+    guest: ureq::Agent,
+}
+
+impl Jobs {
+    pub fn new(signed: Option<Voyager>) -> Self {
+        Self {
+            signed: std::cell::RefCell::new(signed),
+            guest: client::guest_agent(),
         }
-        let page = match guest_get(&agent, &search_url(q, start)) {
-            Ok(body) => parse_search(&body),
-            Err(e) if start == 0 => return Err(e),
-            Err(e) => {
-                stopped = Some(format!("{e:#}"));
-                break;
-            }
-        };
-        if page.is_empty() {
-            break;
-        }
-        start += page.len();
-        for card in page {
-            if !seen.insert(card.id.clone()) || !seen.insert(dedupe_key(&card)) {
-                continue;
-            }
-            if keep(&card) {
-                out.push(card);
+    }
+
+    /// Stop using the session for the rest of this run, saying why once.
+    fn fall_back(&self, e: &anyhow::Error) {
+        if let Some(v) = self.signed.borrow_mut().take() {
+            let name = &v.profile().name;
+            if client::is_not_signed_in(e) {
+                eprintln!(
+                    "note: profile '{name}' is not signed in (expired or wrong cookies); using guest job search.\n      \
+                     Refresh it with `lugh profile add {name}`."
+                );
+            } else {
+                eprintln!("note: signed-in job search failed ({e:#}); using guest job search.");
             }
         }
     }
-    out.truncate(limit);
-    Ok(SearchOutcome {
-        cards: out,
-        stopped,
-        scanned: start,
+
+    fn page(&self, q: &SearchQuery, start: usize) -> Result<Vec<JobCard>> {
+        let signed = self.signed.borrow().as_ref().map(|v| {
+            v.get_with(&signed_search_path(q, start, 25), Accept::Normalized)
+                .map(|res| parse_signed_search(&res))
+        });
+        match signed {
+            Some(Ok(cards)) if !cards.is_empty() || start > 0 => return Ok(cards),
+            Some(Ok(_)) => {
+                // An empty first page may mean LinkedIn changed the reply shape; check guest.
+                client::debug("signed-in search returned nothing; checking guest search");
+                return self.guest_page(q, start);
+            }
+            Some(Err(e)) if start > 0 => return Err(e),
+            Some(Err(e)) => self.fall_back(&e),
+            None => {}
+        }
+        self.guest_page(q, start)
+    }
+
+    fn guest_page(&self, q: &SearchQuery, start: usize) -> Result<Vec<JobCard>> {
+        Ok(parse_search(&guest_get(
+            &self.guest,
+            &search_url(q, start),
+        )?))
+    }
+
+    /// Page through results, keeping cards that pass `keep`, until `limit` are kept,
+    /// `max_scan` cards were looked at, or results run out. Repeat postings (same id,
+    /// or same title and company under another id/location) are dropped. An error on
+    /// a later page ends the search but keeps what was already found.
+    pub fn search(
+        &self,
+        q: &SearchQuery,
+        limit: usize,
+        max_scan: usize,
+        mut keep: impl FnMut(&JobCard) -> bool,
+    ) -> Result<SearchOutcome> {
+        let mut out: Vec<JobCard> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut start = 0;
+        let mut stopped = None;
+        while out.len() < limit && start < max_scan {
+            if start > 0 {
+                // Spacing pages out avoids most rate limiting.
+                std::thread::sleep(std::time::Duration::from_millis(1200));
+            }
+            let page = match self.page(q, start) {
+                Ok(p) => p,
+                Err(e) if start == 0 => return Err(e),
+                Err(e) => {
+                    stopped = Some(format!("{e:#}"));
+                    break;
+                }
+            };
+            if page.is_empty() {
+                break;
+            }
+            start += page.len();
+            for card in page {
+                if !seen.insert(card.id.clone()) || !seen.insert(dedupe_key(&card)) {
+                    continue;
+                }
+                if keep(&card) {
+                    out.push(card);
+                }
+            }
+        }
+        out.truncate(limit);
+        Ok(SearchOutcome {
+            cards: out,
+            stopped,
+            scanned: start,
+        })
+    }
+
+    pub fn detail(&self, input: &str) -> Result<JobDetail> {
+        let id = parse_job_id(input)?;
+        let signed = self.signed.borrow().as_ref().map(|v| {
+            v.get(&signed_detail_path(&id))
+                .and_then(|r| parse_signed_detail(&id, &r))
+        });
+        match signed {
+            Some(Ok(d)) => return Ok(d),
+            Some(Err(e)) => self.fall_back(&e),
+            None => {}
+        }
+        let body = guest_get(
+            &self.guest,
+            &format!("{}/jobs-guest/jobs/api/jobPosting/{id}", client::BASE),
+        )?;
+        Ok(parse_detail(&id, &body))
+    }
+
+    /// The company's application URL, when signed in and the job is applied for off LinkedIn.
+    pub fn apply_url(&self, id: &str) -> Option<String> {
+        let res = self
+            .signed
+            .borrow()
+            .as_ref()
+            .map(|v| v.get(&signed_detail_path(id)))?;
+        match res {
+            Ok(r) => apply_url_from(&r),
+            Err(e) => {
+                self.fall_back(&e);
+                None
+            }
+        }
+    }
+}
+
+/// Rest.li tuple values must have `(),:'` and spaces percent-encoded.
+fn restli(v: &str) -> String {
+    urlencoding::encode(v).into_owned()
+}
+
+pub fn signed_search_path(q: &SearchQuery, start: usize, count: usize) -> String {
+    let mut parts = vec!["origin:JOB_SEARCH_PAGE_OTHER_ENTRY".to_string()];
+    if let Some(k) = &q.keywords {
+        parts.push(format!("keywords:{}", restli(k)));
+    }
+    if let Some(l) = &q.location {
+        parts.push(format!("locationFallback:{}", restli(l)));
+    }
+    let list = |v: Vec<String>| format!("List({})", v.join(","));
+    let mut filters = Vec::new();
+    if let Some(s) = q.posted_within {
+        filters.push(format!("timePostedRange:List(r{s})"));
+    }
+    if !q.workplace.is_empty() {
+        filters.push(format!(
+            "workplaceType:{}",
+            list(q.workplace.iter().map(u8::to_string).collect())
+        ));
+    }
+    if !q.experience.is_empty() {
+        filters.push(format!(
+            "experience:{}",
+            list(q.experience.iter().map(u8::to_string).collect())
+        ));
+    }
+    if !q.job_type.is_empty() {
+        filters.push(format!(
+            "jobType:{}",
+            list(q.job_type.iter().map(char::to_string).collect())
+        ));
+    }
+    if q.easy_apply {
+        filters.push("applyWithLinkedin:List(true)".into());
+    }
+    if q.sort_recent {
+        filters.push("sortBy:List(DD)".into());
+    }
+    if let Some(d) = q.distance_miles {
+        filters.push(format!("distance:List({d})"));
+    }
+    if !filters.is_empty() {
+        parts.push(format!("selectedFilters:({})", filters.join(",")));
+    }
+    parts.push("spellCorrectionEnabled:true".into());
+    format!(
+        "/voyagerJobsDashJobCards?decorationId=com.linkedin.voyager.dash.deco.jobs.search.JobSearchCardsCollection-174\
+         &count={count}&q=jobSearch&query=({})&start={start}",
+        parts.join(",")
+    )
+}
+
+fn signed_detail_path(id: &str) -> String {
+    format!(
+        "/jobs/jobPostings/{id}?decorationId=com.linkedin.voyager.deco.jobs.web.shared.WebLightJobPosting-23"
+    )
+}
+
+/// The first run of digits in the last `:` segment of a job URN, e.g.
+/// `urn:li:fsd_jobPostingCard:(4421598343,JOBS_SEARCH)` → `4421598343`.
+fn job_id_in_urn(urn: &str) -> Option<String> {
+    let last = urn.rsplit(':').next()?;
+    let digits: String = last
+        .chars()
+        .skip_while(|c| !c.is_ascii_digit())
+        .take_while(char::is_ascii_digit)
+        .collect();
+    (!digits.is_empty()).then_some(digits)
+}
+
+fn text_of<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a str> {
+    let x = v.get(key)?;
+    x.as_str()
+        .or_else(|| x.get("text").and_then(serde_json::Value::as_str))
+}
+
+fn date_of_ms(ms: i64) -> String {
+    crate::util::fmt_ms(ms)[..10].to_string()
+}
+
+/// Cards from a normalized `voyagerJobsDashJobCards` reply, in result order.
+pub fn parse_signed_search(res: &serde_json::Value) -> Vec<JobCard> {
+    use serde_json::Value;
+    let included: Vec<&Value> = res
+        .get("included")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().collect())
+        .unwrap_or_default();
+    let ty = |v: &Value| {
+        v.get("$type")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string()
+    };
+    let urn = |v: &Value| {
+        v.get("entityUrn")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string()
+    };
+
+    let titles: std::collections::HashMap<String, String> = included
+        .iter()
+        .filter(|v| ty(v).ends_with("jobs.JobPosting"))
+        .filter_map(|v| {
+            Some((
+                job_id_in_urn(&urn(v))?,
+                v.get("title")?.as_str()?.to_string(),
+            ))
+        })
+        .collect();
+
+    let order: Vec<String> = res
+        .get("data")
+        .and_then(|d| d.get("elements"))
+        .and_then(Value::as_array)
+        .map(|els| {
+            els.iter()
+                .filter_map(|e| find_str(e, "*jobPostingCard").map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut cards: Vec<&Value> = included
+        .iter()
+        .copied()
+        .filter(|v| ty(v).ends_with("jobs.JobPostingCard"))
+        .collect();
+    if !order.is_empty() {
+        cards.sort_by_key(|c| {
+            order
+                .iter()
+                .position(|u| *u == urn(c))
+                .unwrap_or(usize::MAX)
+        });
+    }
+
+    let mut out = Vec::new();
+    for c in cards {
+        let Some(id) = c
+            .get("jobPostingUrn")
+            .and_then(Value::as_str)
+            .and_then(job_id_in_urn)
+            .or_else(|| job_id_in_urn(&urn(c)))
+        else {
+            continue;
+        };
+        if out.iter().any(|x: &JobCard| x.id == id) {
+            continue;
+        }
+        let title = text_of(c, "jobPostingTitle")
+            .or_else(|| text_of(c, "title"))
+            .map(str::to_owned)
+            .or_else(|| titles.get(&id).cloned())
+            .unwrap_or_default();
+        let posted = c
+            .get("footerItems")
+            .and_then(Value::as_array)
+            .and_then(|items| {
+                items.iter().find_map(|i| {
+                    (i.get("type").and_then(Value::as_str) == Some("LISTED_DATE"))
+                        .then(|| i.get("timeAt").and_then(Value::as_i64))
+                        .flatten()
+                })
+            })
+            .map(date_of_ms);
+        out.push(JobCard {
+            url: view_url(&id),
+            title: html::squash(&title),
+            company: html::squash(text_of(c, "primaryDescription").unwrap_or("")),
+            location: html::squash(text_of(c, "secondaryDescription").unwrap_or("")),
+            posted,
+            salary: text_of(c, "tertiaryDescription")
+                .filter(|t| t.chars().any(|ch| ch.is_ascii_digit()))
+                .map(html::squash),
+            id,
+        });
+    }
+    if out.is_empty() {
+        // Older shape: postings only.
+        for (id, title) in titles {
+            out.push(JobCard {
+                url: view_url(&id),
+                title,
+                company: String::new(),
+                location: String::new(),
+                posted: None,
+                salary: None,
+                id,
+            });
+        }
+    }
+    out
+}
+
+/// A job from `/jobs/jobPostings/{id}` (WebLightJobPosting decoration).
+pub fn parse_signed_detail(id: &str, v: &serde_json::Value) -> Result<JobDetail> {
+    use serde_json::Value;
+    let Some(title) = v.get("title").and_then(Value::as_str) else {
+        bail!("unexpected job reply from LinkedIn");
+    };
+    let company = v
+        .get("companyDetails")
+        .and_then(|c| {
+            find_str(c, "companyName")
+                .or_else(|| find(c, "companyResolutionResult").and_then(|r| find_str(r, "name")))
+        })
+        .unwrap_or("");
+    let mut criteria = Vec::new();
+    for (key, label) in [
+        ("formattedExperienceLevel", "Seniority level"),
+        ("formattedEmploymentStatus", "Employment type"),
+    ] {
+        if let Some(x) = v.get(key).and_then(Value::as_str) {
+            criteria.push((label.to_string(), x.to_string()));
+        }
+    }
+    for (key, label) in [
+        ("formattedJobFunctions", "Job function"),
+        ("formattedIndustries", "Industries"),
+    ] {
+        if let Some(a) = v.get(key).and_then(Value::as_array) {
+            let joined: Vec<&str> = a.iter().filter_map(Value::as_str).collect();
+            if !joined.is_empty() {
+                criteria.push((label.to_string(), joined.join(", ")));
+            }
+        }
+    }
+    let method = v
+        .get("applyMethod")
+        .map(|m| m.to_string())
+        .unwrap_or_default();
+    let apply_kind = if method.contains("OffsiteApply") {
+        "offsite"
+    } else if method.contains("OnsiteApply") {
+        "easy_apply"
+    } else {
+        "unknown"
+    };
+    Ok(JobDetail {
+        id: id.to_string(),
+        title: title.to_string(),
+        company: company.to_string(),
+        location: v
+            .get("formattedLocation")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        posted: v.get("listedAt").and_then(Value::as_i64).map(date_of_ms),
+        applicants: v
+            .get("applies")
+            .and_then(Value::as_u64)
+            .map(|n| format!("{n} applicants")),
+        criteria,
+        apply_kind: apply_kind.into(),
+        url: view_url(id),
+        apply_url: apply_url_from(v),
+        description: v
+            .get("description")
+            .and_then(|d| text_of(d, "text").or_else(|| d.as_str()))
+            .unwrap_or("")
+            .trim()
+            .to_string(),
     })
 }
 
@@ -230,16 +592,6 @@ pub fn parse_search(body: &str) -> Vec<JobCard> {
     out
 }
 
-pub fn detail(id: &str) -> Result<JobDetail> {
-    let id = parse_job_id(id)?;
-    let agent = client::guest_agent();
-    let body = guest_get(
-        &agent,
-        &format!("{}/jobs-guest/jobs/api/jobPosting/{id}", client::BASE),
-    )?;
-    Ok(parse_detail(&id, &body))
-}
-
 pub fn parse_detail(id: &str, body: &str) -> JobDetail {
     let doc = Html::parse_document(body);
     let root = doc.root_element();
@@ -278,6 +630,7 @@ pub fn parse_detail(id: &str, body: &str) -> JobDetail {
         criteria,
         apply_kind: apply_kind.into(),
         url: view_url(id),
+        apply_url: None,
         description,
     }
 }
@@ -326,14 +679,6 @@ pub fn contains_all(text: &str, terms: &[String]) -> bool {
 pub fn contains_any(text: &str, terms: &[String]) -> bool {
     let t = text.to_lowercase();
     terms.iter().any(|w| t.contains(&w.to_lowercase()))
-}
-
-/// The company's own application URL, when the job is applied for off LinkedIn.
-pub fn apply_url(v: &Voyager, id: &str) -> Result<Option<String>> {
-    let res = v.get(&format!(
-        "/jobs/jobPostings/{id}?decorationId=com.linkedin.voyager.deco.jobs.web.shared.WebLightJobPosting-23"
-    ))?;
-    Ok(apply_url_from(&res))
 }
 
 pub fn apply_url_from(job: &serde_json::Value) -> Option<String> {
@@ -509,5 +854,110 @@ mod tests {
         );
         let easy = serde_json::json!({"applyMethod": {"com.linkedin.voyager.jobs.ComplexOnsiteApply": {}}});
         assert_eq!(apply_url_from(&easy), None);
+    }
+
+    #[test]
+    fn signed_search_query_is_restli_encoded() {
+        let q = SearchQuery {
+            keywords: Some("rust (senior)".into()),
+            location: Some("Tokyo, Japan".into()),
+            posted_within: Some(604800),
+            workplace: vec![2],
+            experience: vec![],
+            job_type: vec!['F'],
+            easy_apply: true,
+            sort_recent: false,
+            distance_miles: None,
+        };
+        let p = signed_search_path(&q, 25, 25);
+        assert!(p.starts_with("/voyagerJobsDashJobCards?decorationId="));
+        assert!(p.contains("keywords:rust%20%28senior%29,"));
+        assert!(p.contains("locationFallback:Tokyo%2C%20Japan,"));
+        assert!(p.contains(
+            "selectedFilters:(timePostedRange:List(r604800),workplaceType:List(2),jobType:List(F),applyWithLinkedin:List(true))"
+        ));
+        assert!(p.ends_with("&start=25"));
+    }
+
+    #[test]
+    fn parses_signed_search_in_result_order() {
+        let res = serde_json::json!({
+            "data": {"elements": [
+                {"jobCardUnion": {"*jobPostingCard": "urn:li:fsd_jobPostingCard:(222,JOBS_SEARCH)"}},
+                {"jobCardUnion": {"*jobPostingCard": "urn:li:fsd_jobPostingCard:(111,JOBS_SEARCH)"}}
+            ]},
+            "included": [
+                {"$type": "com.linkedin.voyager.dash.jobs.JobPosting",
+                 "entityUrn": "urn:li:fsd_jobPosting:111", "title": "Rust Engineer"},
+                {"$type": "com.linkedin.voyager.dash.jobs.JobPostingCard",
+                 "entityUrn": "urn:li:fsd_jobPostingCard:(111,JOBS_SEARCH)",
+                 "jobPostingUrn": "urn:li:fsd_jobPosting:111",
+                 "primaryDescription": {"text": "Apple"},
+                 "secondaryDescription": {"text": "Minato, Tokyo, Japan (Hybrid)"},
+                 "footerItems": [{"type": "PROMOTED"}, {"type": "LISTED_DATE", "timeAt": 1_796_558_580_000_i64}]},
+                {"$type": "com.linkedin.voyager.dash.jobs.JobPostingCard",
+                 "entityUrn": "urn:li:fsd_jobPostingCard:(222,JOBS_SEARCH)",
+                 "jobPostingTitle": "Backend  Engineer",
+                 "primaryDescription": {"text": "Mercari"},
+                 "secondaryDescription": {"text": "Tokyo, Japan"},
+                 "tertiaryDescription": {"text": "¥8M/yr - ¥12M/yr"}}
+            ]
+        });
+        let cards = parse_signed_search(&res);
+        assert_eq!(cards.len(), 2);
+        assert_eq!(cards[0].id, "222");
+        assert_eq!(cards[0].title, "Backend Engineer");
+        assert_eq!(cards[0].salary.as_deref(), Some("¥8M/yr - ¥12M/yr"));
+        assert_eq!(cards[1].id, "111");
+        assert_eq!(cards[1].title, "Rust Engineer"); // from the JobPosting entity
+        assert_eq!(cards[1].company, "Apple");
+        assert_eq!(cards[1].posted.as_deref(), Some("2026-12-06"));
+        assert_eq!(cards[1].url, "https://www.linkedin.com/jobs/view/111/");
+    }
+
+    #[test]
+    fn parses_signed_detail() {
+        let v = serde_json::json!({
+            "title": "Rust Engineer",
+            "companyDetails": {"com.linkedin.voyager.jobs.JobPostingCompany": {
+                "companyResolutionResult": {"name": "Apple"}}},
+            "formattedLocation": "Tokyo, Japan",
+            "listedAt": 1_796_558_580_000_i64,
+            "applies": 42,
+            "formattedExperienceLevel": "Mid-Senior level",
+            "formattedIndustries": ["Computers", "Software"],
+            "description": {"text": "  Build things.\n"},
+            "applyMethod": {"com.linkedin.voyager.jobs.OffsiteApply": {
+                "companyApplyUrl": "https://jobs.apple.com/123"}}
+        });
+        let d = parse_signed_detail("9", &v).unwrap();
+        assert_eq!(d.company, "Apple");
+        assert_eq!(d.location, "Tokyo, Japan");
+        assert_eq!(d.posted.as_deref(), Some("2026-12-06"));
+        assert_eq!(d.applicants.as_deref(), Some("42 applicants"));
+        assert_eq!(d.apply_kind, "offsite");
+        assert_eq!(d.apply_url.as_deref(), Some("https://jobs.apple.com/123"));
+        assert_eq!(d.description, "Build things.");
+        assert_eq!(
+            d.criteria,
+            vec![
+                ("Seniority level".into(), "Mid-Senior level".into()),
+                ("Industries".into(), "Computers, Software".into())
+            ]
+        );
+        assert!(parse_signed_detail("9", &serde_json::json!({"status": 404})).is_err());
+    }
+
+    #[test]
+    fn job_ids_in_urns() {
+        assert_eq!(
+            job_id_in_urn("urn:li:fsd_jobPostingCard:(4421598343,JOBS_SEARCH)").as_deref(),
+            Some("4421598343")
+        );
+        assert_eq!(
+            job_id_in_urn("urn:li:fsd_jobPosting:12").as_deref(),
+            Some("12")
+        );
+        assert_eq!(job_id_in_urn("urn:li:fsd_jobPosting:x"), None);
     }
 }

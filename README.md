@@ -58,7 +58,11 @@ invalidates the cookies; run `lugh profile add <name>` again to refresh them.
 
 ## Jobs
 
-Search uses LinkedIn's public job pages, so it works with no profile at all.
+Job commands work with or without a profile. With a signed-in profile they use
+LinkedIn's signed-in API, which is rate-limited per account instead of per IP and gives
+the company's own apply link. With no profile, or `--guest`, they use LinkedIn's public
+job pages. If the profile's session has expired, lugh says so once and continues
+signed out.
 
 ```sh
 lugh jobs search rust engineer -l "Jakarta, Indonesia"
@@ -90,9 +94,9 @@ Filters: `--posted 24h|week|month|<seconds>`, `--remote`, `--hybrid`, `--onsite`
 `--type full-time|part-time|contract|temporary|internship|volunteer|other`,
 `--easy-apply`, `--distance <miles>`, `--recent`, `-n <count>`.
 
-When a profile is signed in, `show` and `apply` also look up the company's own
-application URL for jobs that are applied for off LinkedIn. Without one you get the
-LinkedIn posting, which forwards you to it. Easy Apply jobs open on LinkedIn.
+Signed in, `show` and `apply` give the company's own application URL for jobs that
+are applied for off LinkedIn. Signed out you get the LinkedIn posting, which forwards
+you to it. Easy Apply jobs open on LinkedIn.
 
 ## Resume
 
@@ -151,7 +155,9 @@ profile. `LUGH_DEBUG=1` prints every request URL.
 
 ## Caveats
 
-- Job search, job details and apply links are tested against live LinkedIn.
+- Signed-out job search, job details and apply links are tested against live LinkedIn.
+  Signed-in job search follows the endpoint used by other open-source clients and falls
+  back to signed-out search if it fails.
 - Sign-in checks, messages, comments, reactions, profile updates and resume upload use
   LinkedIn's undocumented internal API. LinkedIn changes it without notice. Messaging,
   sign-in and reactions follow endpoints used by other open-source clients. Profile

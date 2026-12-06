@@ -169,10 +169,11 @@ impl Voyager {
             Ok(resp) => {
                 let status = resp.status();
                 if (300..400).contains(&status) {
-                    bail!(
+                    return Err(NotSignedIn(format!(
                         "LinkedIn redirected (HTTP {status}): profile '{name}' is not signed in (expired or wrong cookies). \
                          Run `lugh profile add {name}` with fresh cookies"
-                    );
+                    ))
+                    .into());
                 }
                 let mut body = String::new();
                 resp.into_reader()
@@ -195,11 +196,12 @@ impl Voyager {
                     .and_then(|v| v.get("message").and_then(Value::as_str).map(str::to_owned))
                     .unwrap_or_default();
                 match code {
-                    401 | 403 => bail!(
+                    401 | 403 => Err(NotSignedIn(format!(
                         "LinkedIn rejected the session for profile '{name}' (HTTP {code}). \
                          Refresh it with `lugh profile add {name}`{}",
                         suffix(&detail)
-                    ),
+                    ))
+                    .into()),
                     429 | 999 => bail!("LinkedIn is rate-limiting this account (HTTP {code}); slow down and retry later"),
                     _ => bail!("LinkedIn returned HTTP {code}{}", suffix(&detail)),
                 }
@@ -207,6 +209,22 @@ impl Voyager {
             Err(e) => Err(e.into()),
         }
     }
+}
+
+/// The profile's cookies are expired, signed out or wrong.
+#[derive(Debug)]
+pub struct NotSignedIn(pub String);
+
+impl std::fmt::Display for NotSignedIn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NotSignedIn {}
+
+pub fn is_not_signed_in(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<NotSignedIn>().is_some()
 }
 
 fn suffix(detail: &str) -> String {
