@@ -377,7 +377,8 @@ fn run(cli: Cli) -> Result<()> {
             } else {
                 store.resolve(None).ok().map(Voyager::new)
             };
-            jobs_cmd(&store, pick, &jobs::Jobs::new(signed), cli.json, j.cmd)
+            let client = jobs::Jobs::new(signed, Some(store.cache_file("geo.json")));
+            jobs_cmd(&store, pick, &client, cli.json, j.cmd)
         }
         Cmd::Resume(c) => resume_cmd(&store, session()?, cli.json, c),
         Cmd::Me(c) => me_cmd(session()?, cli.json, c),
@@ -626,6 +627,7 @@ fn search_query(a: &SearchArgs) -> Result<jobs::SearchQuery> {
         easy_apply: a.easy_apply,
         sort_recent: a.recent,
         distance_miles: a.distance,
+        geo_id: None,
     })
 }
 
@@ -656,6 +658,27 @@ fn jobs_cmd(
                         "hint: without -l, \"{place}\" only matches posting text, so results can be anywhere.\n      \
                          Try: lugh jobs search {rest} -l \"{loc}\""
                     );
+                }
+            }
+            if let Some(place) = q.location.clone() {
+                let unresolved = |why: String| {
+                    eprintln!("warning: {why}");
+                    // Signed-in search would quietly use the member's own location instead.
+                    client.use_guest(&format!(
+                        "searching signed out so the location \"{place}\" still applies"
+                    ));
+                };
+                match client.resolve_geo(&place) {
+                    Ok(Some(g)) => {
+                        if !json && jobs::norm_words(&g.name) != jobs::norm_words(&place) {
+                            eprintln!("Location: {} (geo id {})", g.name, g.id);
+                        }
+                        q.geo_id = Some(g.id);
+                    }
+                    Ok(None) => unresolved(format!(
+                        "LinkedIn has no place matching \"{place}\"; check the spelling or pass a geo id with -l"
+                    )),
+                    Err(e) => unresolved(format!("could not look up \"{place}\": {e:#}")),
                 }
             }
             if let Some(c) = &a.company {

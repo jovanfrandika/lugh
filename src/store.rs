@@ -160,6 +160,11 @@ impl Store {
         }
     }
 
+    /// A cache file shared by all profiles (e.g. resolved job-search locations).
+    pub fn cache_file(&self, name: &str) -> PathBuf {
+        self.root.join(name)
+    }
+
     /// Per-profile data directory (resume upload log, etc).
     pub fn data_dir(&self, name: &str) -> Result<PathBuf> {
         let d = self.root.join("data").join(name);

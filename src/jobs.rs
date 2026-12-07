@@ -15,6 +15,9 @@ use serde::Serialize;
 pub struct SearchQuery {
     pub keywords: Option<String>,
     pub location: Option<String>,
+    /// LinkedIn geo id for `location` (see [`Jobs::resolve_geo`]). Signed-in
+    /// search ignores a location given only by name.
+    pub geo_id: Option<String>,
     /// `r86400` style seconds range.
     pub posted_within: Option<u64>,
     /// 1 on-site, 2 remote, 3 hybrid.
@@ -67,6 +70,9 @@ pub fn search_url(q: &SearchQuery, start: usize) -> String {
     }
     if let Some(l) = &q.location {
         params.push(("location".into(), l.clone()));
+    }
+    if let Some(g) = &q.geo_id {
+        params.push(("geoId".into(), g.clone()));
     }
     if let Some(s) = q.posted_within {
         params.push(("f_TPR".into(), format!("r{s}")));
@@ -122,13 +128,103 @@ pub struct SearchOutcome {
 pub struct Jobs {
     signed: std::cell::RefCell<Option<Voyager>>,
     guest: ureq::Agent,
+    /// JSON map of lowercased place name → [geo id, LinkedIn's display name].
+    geo_cache: Option<std::path::PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Geo {
+    pub id: String,
+    pub name: String,
+}
+
+const GEO_TYPEAHEAD: &str = "https://www.linkedin.com/jobs-guest/api/typeaheadHits?origin=jserp\
+     &typeaheadType=GEO&geoTypes=POPULATED_PLACE,ADMIN_DIVISION_2,MARKET_AREA,COUNTRY_REGION&query=";
+
+/// Typeahead reply: `[{"id":"103689695","type":"GEO","displayName":"Tokyo, Tokyo, Japan"}, …]`.
+pub fn parse_geo_hits(v: &serde_json::Value) -> Option<Geo> {
+    let hit = v.as_array()?.first()?;
+    Some(Geo {
+        id: hit.get("id")?.as_str()?.to_string(),
+        name: hit
+            .get("displayName")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+    })
 }
 
 impl Jobs {
-    pub fn new(signed: Option<Voyager>) -> Self {
+    pub fn new(signed: Option<Voyager>, geo_cache: Option<std::path::PathBuf>) -> Self {
         Self {
             signed: std::cell::RefCell::new(signed),
             guest: client::guest_agent(),
+            geo_cache,
+        }
+    }
+
+    /// Turn a place name into LinkedIn's geo id. A number is taken as a geo id
+    /// as-is. Results are cached on disk. Ok(None) means LinkedIn knows no such place.
+    pub fn resolve_geo(&self, place: &str) -> Result<Option<Geo>> {
+        let place = place.trim();
+        if !place.is_empty() && place.chars().all(|c| c.is_ascii_digit()) {
+            return Ok(Some(Geo {
+                id: place.to_string(),
+                name: place.to_string(),
+            }));
+        }
+        let key = place.to_lowercase();
+        let mut cache: std::collections::BTreeMap<String, (String, String)> = self
+            .geo_cache
+            .as_ref()
+            .and_then(|p| std::fs::read(p).ok())
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        if let Some((id, name)) = cache.get(&key) {
+            return Ok(Some(Geo {
+                id: id.clone(),
+                name: name.clone(),
+            }));
+        }
+        let url = format!("{GEO_TYPEAHEAD}{}", urlencoding::encode(place));
+        // Signed-in requests pass LinkedIn's bot check; guest ones fail about half the time.
+        let signed = self.signed.borrow().as_ref().map(|v| v.get(&url));
+        let reply = match signed {
+            Some(Ok(v)) => v,
+            _ => {
+                let mut wait = 2;
+                let mut attempt = 0;
+                loop {
+                    let body = guest_get(&self.guest, &url)?;
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) {
+                        break v;
+                    }
+                    attempt += 1;
+                    if attempt >= 4 {
+                        bail!("LinkedIn's location lookup kept answering with a bot check; try again shortly or pass a geo id with -l");
+                    }
+                    client::debug(&format!(
+                        "location lookup got a bot check, retrying in {wait}s"
+                    ));
+                    std::thread::sleep(std::time::Duration::from_secs(wait));
+                    wait *= 2;
+                }
+            }
+        };
+        let geo = parse_geo_hits(&reply);
+        if let (Some(g), Some(path)) = (&geo, &self.geo_cache) {
+            cache.insert(key, (g.id.clone(), g.name.clone()));
+            if let Ok(bytes) = serde_json::to_vec_pretty(&cache) {
+                let _ = crate::store::write_private(path, &bytes);
+            }
+        }
+        Ok(geo)
+    }
+
+    /// Stop using the session for the rest of this run, with this note if it was in use.
+    pub fn use_guest(&self, note: &str) {
+        if self.signed.borrow_mut().take().is_some() {
+            eprintln!("note: {note}");
         }
     }
 
@@ -267,7 +363,9 @@ pub fn signed_search_path(q: &SearchQuery, start: usize, count: usize) -> String
     if let Some(k) = &q.keywords {
         parts.push(format!("keywords:{}", restli(k)));
     }
-    if let Some(l) = &q.location {
+    if let Some(g) = &q.geo_id {
+        parts.push(format!("locationUnion:(geoId:{g})"));
+    } else if let Some(l) = &q.location {
         parts.push(format!("locationFallback:{}", restli(l)));
     }
     let list = |v: Vec<String>| format!("List({})", v.join(","));
@@ -797,6 +895,7 @@ mod tests {
             easy_apply: true,
             sort_recent: true,
             distance_miles: None,
+            geo_id: None,
         };
         let u = search_url(&q, 20);
         assert!(u.contains("keywords=rust%20engineer"));
@@ -868,11 +967,20 @@ mod tests {
             easy_apply: true,
             sort_recent: false,
             distance_miles: None,
+            geo_id: None,
         };
         let p = signed_search_path(&q, 25, 25);
         assert!(p.starts_with("/voyagerJobsDashJobCards?decorationId="));
         assert!(p.contains("keywords:rust%20%28senior%29,"));
         assert!(p.contains("locationFallback:Tokyo%2C%20Japan,"));
+        let with_geo = SearchQuery {
+            geo_id: Some("103689695".into()),
+            ..q.clone()
+        };
+        let pg = signed_search_path(&with_geo, 0, 25);
+        assert!(pg.contains("locationUnion:(geoId:103689695),"));
+        assert!(!pg.contains("locationFallback"));
+        assert!(search_url(&with_geo, 0).contains("geoId=103689695"));
         assert!(p.contains(
             "selectedFilters:(timePostedRange:List(r604800),workplaceType:List(2),jobType:List(F),applyWithLinkedin:List(true))"
         ));
@@ -959,5 +1067,40 @@ mod tests {
             Some("12")
         );
         assert_eq!(job_id_in_urn("urn:li:fsd_jobPosting:x"), None);
+    }
+
+    #[test]
+    fn geo_hits() {
+        let v = serde_json::json!([{"id": "103689695", "type": "GEO", "displayName": "Tokyo, Tokyo, Japan"},
+                                   {"id": "107056877", "type": "GEO", "displayName": "Minato"}]);
+        assert_eq!(
+            parse_geo_hits(&v),
+            Some(Geo {
+                id: "103689695".into(),
+                name: "Tokyo, Tokyo, Japan".into()
+            })
+        );
+        assert_eq!(parse_geo_hits(&serde_json::json!([])), None);
+    }
+
+    #[test]
+    fn numeric_location_is_a_geo_id_and_cache_is_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("geo.json");
+        std::fs::write(
+            &cache,
+            r#"{"san francisco bay area": ["90000084", "San Francisco Bay Area"]}"#,
+        )
+        .unwrap();
+        let j = Jobs::new(None, Some(cache));
+        assert_eq!(j.resolve_geo("90000084").unwrap().unwrap().id, "90000084");
+        // Served from the cache, no network.
+        assert_eq!(
+            j.resolve_geo(" San Francisco Bay Area ")
+                .unwrap()
+                .unwrap()
+                .id,
+            "90000084"
+        );
     }
 }

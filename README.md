@@ -83,7 +83,10 @@ lugh jobs apply 4488519893                # print the apply link and open it in 
 lugh jobs apply 4488519893 --no-open
 ```
 
-Put the place in `-l`. Keywords are matched against the whole posting, so
+Put the place in `-l`. lugh looks it up as a LinkedIn location (printed as
+`Location: …`, remembered afterwards); `-l` also takes a LinkedIn geo id such as
+`-l 90000084` (San Francisco Bay Area). If LinkedIn doesn't know the place, lugh warns
+and searches signed out, because signed-in search would otherwise use your own location. Keywords are matched against the whole posting, so
 `lugh jobs search apple tokyo japan` finds Apple jobs anywhere that mention Tokyo. lugh
 spots a trailing place name like that and suggests the `-l` form. To skip typing it,
 set a default with `export LUGH_LOCATION="Tokyo, Japan"` or
