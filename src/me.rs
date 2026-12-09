@@ -214,3 +214,159 @@ mod tests {
         );
     }
 }
+
+// ---------------------------------------------------------------- positions
+
+#[derive(Debug, Serialize, Clone)]
+pub struct Position {
+    /// Numeric id, the last part of `urn:li:fsd_profilePosition:(ACoAA…,<id>)`.
+    pub id: String,
+    pub urn: String,
+    pub company: String,
+    pub employment_type: Option<String>,
+    /// `YYYY-MM` (or `YYYY`).
+    pub start: Option<String>,
+    /// None means present.
+    pub end: Option<String>,
+    /// locale → value
+    pub title: BTreeMap<String, String>,
+    pub description: BTreeMap<String, String>,
+    pub location: BTreeMap<String, String>,
+}
+
+pub fn fetch_positions(v: &Voyager, member_id: &str) -> Result<Vec<Position>> {
+    let res = v.get(&format!(
+        "/identity/dash/profilePositionGroups?q=viewee&profileUrn={}\
+         &decorationId=com.linkedin.voyager.dash.deco.identity.profile.FullProfilePositionGroup-21",
+        urlencoding::encode(&format!("urn:li:fsd_profile:{member_id}"))
+    ))?;
+    Ok(parse_positions(&res))
+}
+
+fn ym(d: &Value) -> Option<String> {
+    let y = d.get("year")?.as_i64()?;
+    Some(match d.get("month").and_then(Value::as_i64) {
+        Some(m) => format!("{y:04}-{m:02}"),
+        None => format!("{y:04}"),
+    })
+}
+
+fn locale_map(p: &Value, multi: &str, plain: &str) -> BTreeMap<String, String> {
+    let mut m: BTreeMap<String, String> = p
+        .get(multi)
+        .and_then(Value::as_object)
+        .map(|o| {
+            o.iter()
+                .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string())))
+                .filter(|(_, v)| !v.trim().is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    if m.is_empty() {
+        if let Some(s) = p
+            .get(plain)
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            m.insert("default".into(), s.to_string());
+        }
+    }
+    m
+}
+
+pub fn parse_positions(res: &Value) -> Vec<Position> {
+    let groups = res.get("elements").and_then(Value::as_array);
+    groups
+        .into_iter()
+        .flatten()
+        .flat_map(|g| {
+            g.get("profilePositionInPositionGroup")
+                .and_then(|x| x.get("elements"))
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default()
+        })
+        .filter_map(|p| {
+            let urn = p.get("entityUrn")?.as_str()?.to_string();
+            let id: String = urn
+                .trim_end_matches(')')
+                .rsplit([',', ':'])
+                .next()?
+                .to_string();
+            let range = p.get("dateRange");
+            Some(Position {
+                id,
+                company: p
+                    .get("companyName")
+                    .and_then(Value::as_str)
+                    .or_else(|| {
+                        p.get("company")
+                            .and_then(|c| c.get("name"))
+                            .and_then(Value::as_str)
+                    })
+                    .unwrap_or("")
+                    .to_string(),
+                employment_type: p
+                    .get("employmentType")
+                    .and_then(|e| e.get("name"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                start: range.and_then(|r| r.get("start")).and_then(ym),
+                end: range.and_then(|r| r.get("end")).and_then(ym),
+                title: locale_map(&p, "multiLocaleTitle", "title"),
+                description: locale_map(&p, "multiLocaleDescription", "description"),
+                location: {
+                    let l = locale_map(&p, "multiLocaleLocationName", "locationName");
+                    if l.is_empty() {
+                        locale_map(&p, "multiLocaleGeoLocationName", "geoLocationName")
+                    } else {
+                        l
+                    }
+                },
+                urn,
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod position_tests {
+    use super::*;
+
+    #[test]
+    fn parses_grouped_positions() {
+        let pos = |id: &str, title: &str, start: (i64, i64), end: Option<(i64, i64)>| {
+            let mut range = json!({"start": {"year": start.0, "month": start.1}});
+            if let Some(e) = end {
+                range["end"] = json!({"year": e.0, "month": e.1});
+            }
+            json!({"entityUrn": format!("urn:li:fsd_profilePosition:(ACoAAB,{id})"),
+                   "companyName": "Rakuten", "title": title,
+                   "multiLocaleTitle": {"en_US": title, "ja_JP": format!("{title} (ja)")},
+                   "multiLocaleDescription": {"en_US": "Kept things up."},
+                   "multiLocaleLocationName": {"en_US": ""},
+                   "multiLocaleGeoLocationName": {"en_US": "Tokyo, Japan"},
+                   "employmentType": {"name": "Full-time"},
+                   "dateRange": range})
+        };
+        let res = json!({"elements": [
+            {"companyName": "Rakuten", "profilePositionInPositionGroup": {"elements": [
+                pos("222", "Site Reliability Engineer", (2025, 7), None),
+                pos("111", "Associate SRE", (2024, 4), Some((2025, 6)))]}},
+            {"companyName": "Acme", "profilePositionInPositionGroup": {"elements": [
+                {"entityUrn": "urn:li:fsd_profilePosition:(ACoAAB,333)", "companyName": "Acme",
+                 "title": "Intern", "dateRange": {"start": {"year": 2022}}}]}}
+        ]});
+        let p = parse_positions(&res);
+        assert_eq!(p.len(), 3);
+        assert_eq!(p[0].id, "222");
+        assert_eq!(p[0].end, None);
+        assert_eq!(p[0].start.as_deref(), Some("2025-07"));
+        assert_eq!(p[0].title["ja_JP"], "Site Reliability Engineer (ja)");
+        assert_eq!(p[0].location["en_US"], "Tokyo, Japan"); // empty LocationName falls back to geo
+        assert_eq!(p[1].end.as_deref(), Some("2025-06"));
+        assert_eq!(p[2].start.as_deref(), Some("2022"));
+        assert_eq!(p[2].title["default"], "Intern");
+        assert!(p[2].description.is_empty());
+    }
+}

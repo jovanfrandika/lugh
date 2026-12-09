@@ -227,6 +227,9 @@ enum MeCmd {
     },
     /// Languages your profile is published in
     Locales,
+    /// Experience entries
+    #[command(subcommand)]
+    Positions(PosCmd),
     /// Set name, headline or summary for one language
     Update {
         /// Language to edit, e.g. en_US, id_ID, ja_JP
@@ -248,6 +251,17 @@ enum MeCmd {
         force: bool,
         #[arg(long)]
         dry_run: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum PosCmd {
+    /// Each position's id, title, company, dates, location and description, per language
+    #[command(alias = "ls")]
+    List {
+        /// Only this language, e.g. en_US, ja_JP
+        #[arg(long)]
+        locale: Option<String>,
     },
 }
 
@@ -978,6 +992,60 @@ fn me_cmd(mut v: Voyager, json: bool, c: MeCmd) -> Result<()> {
                 let summary = get("summary");
                 if !summary.is_empty() {
                     println!("  About:\n    {}", summary.replace('\n', "\n    "));
+                }
+                println!();
+            }
+            Ok(())
+        }
+        MeCmd::Positions(PosCmd::List { locale }) => {
+            let member = match &v.profile().member_id {
+                Some(m) => m.clone(),
+                None => me::whoami(&v)?.member_id,
+            };
+            let positions = me::fetch_positions(&v, &member)?;
+            if json {
+                return print_json(&positions);
+            }
+            let only = locale
+                .map(|l| util::normalize_locale(&l).context("locale looks like en_US or ja_JP"))
+                .transpose()?;
+            if positions.is_empty() {
+                println!("No positions on this profile.");
+            }
+            for p in &positions {
+                let range = format!(
+                    "{} – {}",
+                    p.start.as_deref().unwrap_or("?"),
+                    p.end.as_deref().unwrap_or("present")
+                );
+                let mut locales: Vec<&String> = p
+                    .title
+                    .keys()
+                    .chain(p.description.keys())
+                    .chain(p.location.keys())
+                    .collect();
+                locales.sort();
+                locales.dedup();
+                if let Some(l) = &only {
+                    locales.retain(|x| *x == l);
+                }
+                println!("{}  {} · {range}", p.id, p.company);
+                if let Some(t) = &p.employment_type {
+                    println!("  {t}");
+                }
+                for l in locales {
+                    let get = |m: &std::collections::BTreeMap<String, String>| {
+                        m.get(l).cloned().unwrap_or_default()
+                    };
+                    println!("  [{l}] {}", get(&p.title));
+                    let loc = get(&p.location);
+                    if !loc.is_empty() {
+                        println!("    Location: {loc}");
+                    }
+                    let d = get(&p.description);
+                    if !d.is_empty() {
+                        println!("    {}", d.trim().replace('\n', "\n    "));
+                    }
                 }
                 println!();
             }

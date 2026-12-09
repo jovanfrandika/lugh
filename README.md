@@ -129,6 +129,9 @@ lugh me update --locale id_ID --headline "Insinyur Rust" --summary-file about.id
 lugh me update --locale ja_JP --first-name 太郎 --last-name 山田 --dry-run
 ```
 
+`lugh me positions list [--locale ja_JP]` shows your Experience entries: each one's id,
+company, dates, and per-language title, location and description.
+
 Locales are written like `en_US`, `id-ID`, `pt_BR`. LinkedIn's legacy codes
 (`in_ID` for Indonesian, `iw_IL` for Hebrew) are matched automatically. To add a new
 language, create it once on linkedin.com (Profile → "Add profile in another language"),
