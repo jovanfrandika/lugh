@@ -246,9 +246,10 @@ enum MeCmd {
         /// Read the summary ("About") from a file
         #[arg(long)]
         summary_file: Option<PathBuf>,
-        /// Allow a language that is not on your profile yet
-        #[arg(long)]
-        force: bool,
+        /// Create this language version of your profile if it doesn't exist yet
+        /// (needs --headline; the name defaults to your primary-language name)
+        #[arg(long, alias = "force")]
+        add_language: bool,
         #[arg(long)]
         dry_run: bool,
     },
@@ -1117,8 +1118,8 @@ fn me_cmd(mut v: Voyager, json: bool, c: MeCmd) -> Result<()> {
                 && !force
             {
                 bail!(
-                    "your profile has no {loc} version (it has: {}). Create it once on linkedin.com \
-                     (Profile → \"Add profile in another language\"), or pass --force to try anyway",
+                    "your profile has no {loc} version (it has: {}). Create it first with \
+                     `lugh me update --locale {loc} --add-language --headline \"…\"`, or pass --force to try anyway",
                     profile.supported_locales.join(", ")
                 );
             }
@@ -1184,7 +1185,7 @@ fn me_cmd(mut v: Voyager, json: bool, c: MeCmd) -> Result<()> {
             headline,
             summary,
             summary_file,
-            force,
+            add_language,
             dry_run,
         } => {
             let wanted = util::normalize_locale(&locale)
@@ -1227,20 +1228,34 @@ fn me_cmd(mut v: Voyager, json: bool, c: MeCmd) -> Result<()> {
                 }
             }
             let p = me::fetch_profile(&v, &my_public_id(&v)?)?;
-            let loc = match_locale(&wanted, &p.supported_locales);
-            if !p.supported_locales.contains(&loc) && !force {
+            let mut loc = match_locale(&wanted, &p.supported_locales);
+            let is_new = !p.supported_locales.contains(&loc);
+            if is_new && !add_language {
                 bail!(
-                    "your profile has no {loc} version (it has: {}). Create it once on linkedin.com \
-                     (Profile → \"Add profile in another language\"), or pass --force to try anyway",
+                    "your profile has no {loc} version (it has: {}). Create it with \
+                     `lugh me update --locale {loc} --add-language --headline \"…\"`",
                     p.supported_locales.join(", ")
                 );
             }
-            let patch = me::build_patch(&p, &loc, &changes);
+            if is_new {
+                loc = me::linkedin_locale(&loc);
+            }
+            let mut patch = me::build_patch(&p, &loc, &changes);
+            if is_new {
+                me::add_language(&mut patch, &p, &loc)?;
+            }
             v.dry_run = dry_run;
             me::update(&v, &p, &patch)?;
             if !dry_run {
                 let names: Vec<&str> = changes.iter().map(|(f, _)| *f).collect();
-                println!("Updated {} for {loc}.", names.join(", "));
+                if is_new {
+                    println!(
+                        "Added the {loc} version of your profile ({}).",
+                        names.join(", ")
+                    );
+                } else {
+                    println!("Updated {} for {loc}.", names.join(", "));
+                }
             }
             Ok(())
         }

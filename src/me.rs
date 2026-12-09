@@ -151,6 +151,64 @@ pub fn build_patch(profile: &Profile, locale: &str, changes: &[(&str, String)]) 
     json!({ "patch": { "$set": set } })
 }
 
+/// LinkedIn stores some languages under legacy codes: Indonesian `in`, Hebrew `iw`.
+pub fn linkedin_locale(locale: &str) -> String {
+    match locale.split_once('_') {
+        Some(("id", c)) => format!("in_{c}"),
+        Some(("he", c)) => format!("iw_{c}"),
+        _ => locale.to_string(),
+    }
+}
+
+/// Add a new language version to the profile: the patch must also list the
+/// language in `supportedLocales`, or LinkedIn answers 422. Name fields default
+/// to the primary language's values; a headline is required.
+pub fn add_language(patch: &mut Value, profile: &Profile, locale: &str) -> Result<()> {
+    let set = patch["patch"]["$set"]
+        .as_object_mut()
+        .context("internal: patch has no $set")?;
+    if !set.contains_key("multiLocaleHeadline") {
+        bail!("a new language version needs a headline in that language: add --headline");
+    }
+    let primary = profile
+        .primary_locale
+        .clone()
+        .unwrap_or_else(|| "en_US".into());
+    for f in ["firstName", "lastName"] {
+        let key = format!("multiLocale{}{}", f[..1].to_uppercase(), &f[1..]);
+        if !set.contains_key(&key) {
+            let Some(v) = profile.fields.get(f).and_then(|m| m.get(&primary)) else {
+                bail!(
+                    "no {primary} {f} to copy; pass --{} for the new language",
+                    if f == "firstName" {
+                        "first-name"
+                    } else {
+                        "last-name"
+                    }
+                );
+            };
+            let mut per: Map<String, Value> = profile.fields[f]
+                .iter()
+                .map(|(k, v)| (k.clone(), json!(v)))
+                .collect();
+            per.insert(locale.to_string(), json!(v));
+            set.insert(key, Value::Object(per));
+        }
+    }
+    let mut locales: Vec<Value> = profile
+        .supported_locales
+        .iter()
+        .chain(std::iter::once(&locale.to_string()))
+        .filter_map(|l| {
+            let (lang, country) = l.split_once('_')?;
+            Some(json!({"language": lang, "country": country}))
+        })
+        .collect();
+    locales.dedup();
+    set.insert("supportedLocales".into(), Value::Array(locales));
+    Ok(())
+}
+
 pub fn update(v: &Voyager, profile: &Profile, patch: &Value) -> Result<()> {
     let mut path = format!(
         "/identity/dash/profiles/{}",
@@ -201,6 +259,37 @@ mod tests {
         assert_eq!(p.fields["headline"]["in_ID"], "Insinyur");
         assert_eq!(p.fields["summary"]["en_US"], "Hello");
         assert!(parse_profile(&sample(), "nobody").is_err());
+    }
+
+    #[test]
+    fn adding_a_language_lists_it_and_copies_the_name() {
+        let p = parse_profile(&sample(), "ada").unwrap();
+        let mut patch = build_patch(
+            &p,
+            "ja_JP",
+            &[
+                ("firstName", "Ada".into()),
+                ("lastName", "L".into()),
+                ("headline", "エンジニア".into()),
+            ],
+        );
+        add_language(&mut patch, &p, "ja_JP").unwrap();
+        let set = &patch["patch"]["$set"];
+        assert_eq!(
+            set["supportedLocales"],
+            json!([{"language": "en", "country": "US"}, {"language": "in", "country": "ID"},
+                   {"language": "ja", "country": "JP"}])
+        );
+        assert_eq!(set["multiLocaleHeadline"]["ja_JP"], "エンジニア");
+        assert_eq!(set["multiLocaleHeadline"]["en_US"], "Engineer");
+        // sample() has no firstName at all, so copying it must fail clearly.
+        let mut bare = build_patch(&p, "ja_JP", &[("summary", "x".into())]);
+        assert!(add_language(&mut bare, &p, "ja_JP")
+            .unwrap_err()
+            .to_string()
+            .contains("--headline"));
+        assert_eq!(linkedin_locale("id_ID"), "in_ID");
+        assert_eq!(linkedin_locale("ja_JP"), "ja_JP");
     }
 
     #[test]

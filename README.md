@@ -147,8 +147,13 @@ on linkedin.com.
 
 Locales are written like `en_US`, `id-ID`, `pt_BR`. LinkedIn's legacy codes
 (`in_ID` for Indonesian, `iw_IL` for Hebrew) are matched automatically. To add a new
-language, create it once on linkedin.com (Profile → "Add profile in another language"),
-or pass `--force`.
+language version, add `--add-language` with a headline in that language; the name
+defaults to your primary-language name:
+
+```sh
+lugh me update --locale ja_JP --add-language --headline "サイトリライアビリティエンジニア (SRE)"
+lugh me update --locale id_ID --add-language --headline "Site Reliability Engineer" --dry-run
+```
 
 ## Posts: comment and react
 
