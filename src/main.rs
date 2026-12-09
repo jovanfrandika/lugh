@@ -263,6 +263,34 @@ enum PosCmd {
         #[arg(long)]
         locale: Option<String>,
     },
+    /// Change one position (id from `list`); title and description are per language
+    Update {
+        id: String,
+        /// Language of --title/--description (default: the profile's primary language)
+        #[arg(long)]
+        locale: Option<String>,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long, conflicts_with = "description_file")]
+        description: Option<String>,
+        /// Read the description from a file
+        #[arg(long)]
+        description_file: Option<PathBuf>,
+        /// Place name or LinkedIn geo id, e.g. "Tokyo, Japan"
+        #[arg(long)]
+        location: Option<String>,
+        /// Start month, YYYY-MM
+        #[arg(long)]
+        start: Option<String>,
+        /// End month, YYYY-MM, or "present"
+        #[arg(long)]
+        end: Option<String>,
+        /// Allow a language that is not on your profile yet
+        #[arg(long)]
+        force: bool,
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1048,6 +1076,88 @@ fn me_cmd(mut v: Voyager, json: bool, c: MeCmd) -> Result<()> {
                     }
                 }
                 println!();
+            }
+            Ok(())
+        }
+        MeCmd::Positions(PosCmd::Update {
+            id,
+            locale,
+            title,
+            description,
+            description_file,
+            location,
+            start,
+            end,
+            force,
+            dry_run,
+        }) => {
+            let member = match &v.profile().member_id {
+                Some(m) => m.clone(),
+                None => me::whoami(&v)?.member_id,
+            };
+            let description = match description_file {
+                Some(f) => Some(
+                    std::fs::read_to_string(&f)
+                        .with_context(|| format!("reading {}", f.display()))?,
+                ),
+                None => description,
+            };
+            let profile = me::fetch_profile(&v, &my_public_id(&v)?)?;
+            let wanted = match &locale {
+                Some(l) => util::normalize_locale(l)
+                    .with_context(|| format!("'{l}' is not a locale like en_US or ja_JP"))?,
+                None => profile
+                    .primary_locale
+                    .clone()
+                    .unwrap_or_else(|| "en_US".into()),
+            };
+            let loc = match_locale(&wanted, &profile.supported_locales);
+            if (title.is_some() || description.is_some())
+                && !profile.supported_locales.contains(&loc)
+                && !force
+            {
+                bail!(
+                    "your profile has no {loc} version (it has: {}). Create it once on linkedin.com \
+                     (Profile → \"Add profile in another language\"), or pass --force to try anyway",
+                    profile.supported_locales.join(", ")
+                );
+            }
+            let geo_urn = match &location {
+                Some(place) => {
+                    let lookup = jobs::Jobs::new(Some(Voyager::new(v.profile().clone())), None);
+                    let g = lookup
+                        .resolve_geo(place)?
+                        .with_context(|| format!("LinkedIn has no place matching \"{place}\""))?;
+                    if jobs::norm_words(&g.name) != jobs::norm_words(place) {
+                        eprintln!("Location: {} (geo id {})", g.name, g.id);
+                    }
+                    Some(format!("urn:li:fsd_geo:{}", g.id))
+                }
+                None => None,
+            };
+            let edit = me::PositionEdit {
+                locale: loc.clone(),
+                title: title.map(|t| t.trim().to_string()),
+                description: description.map(|d| d.trim().to_string()),
+                geo_urn,
+                start: start.as_deref().map(me::parse_month).transpose()?,
+                end: match end.as_deref().map(str::trim) {
+                    None => None,
+                    Some(e) if e.eq_ignore_ascii_case("present") => Some(None),
+                    Some(e) => Some(Some(me::parse_month(e)?)),
+                },
+            };
+            let raw = me::fetch_position_raw(&v, &member, &id)?;
+            let patch = me::build_position_patch(&raw, &edit)?;
+            let urn = raw["entityUrn"].as_str().unwrap_or_default().to_string();
+            v.dry_run = dry_run;
+            me::update_position(&v, &urn, profile.version_tag.as_deref(), &patch)?;
+            if !dry_run {
+                let fields: Vec<&str> = patch["patch"]["$set"]
+                    .as_object()
+                    .map(|m| m.keys().map(String::as_str).collect())
+                    .unwrap_or_default();
+                println!("Updated position {id} ({}) for {loc}.", fields.join(", "));
             }
             Ok(())
         }

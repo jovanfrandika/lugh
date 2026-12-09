@@ -370,3 +370,252 @@ mod position_tests {
         assert!(p[2].description.is_empty());
     }
 }
+
+/// LinkedIn's limits for position fields.
+pub const MAX_POSITION_TITLE: usize = 100;
+pub const MAX_POSITION_DESCRIPTION: usize = 2000;
+
+/// The raw position object for `id`, as LinkedIn returns it.
+pub fn fetch_position_raw(v: &Voyager, member_id: &str, id: &str) -> Result<Value> {
+    let res = v.get(&format!(
+        "/identity/dash/profilePositionGroups?q=viewee&profileUrn={}\
+         &decorationId=com.linkedin.voyager.dash.deco.identity.profile.FullProfilePositionGroup-21",
+        urlencoding::encode(&format!("urn:li:fsd_profile:{member_id}"))
+    ))?;
+    res.get("elements")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|g| {
+            g.get("profilePositionInPositionGroup")?
+                .get("elements")?
+                .as_array()
+        })
+        .flatten()
+        .find(|p| {
+            p.get("entityUrn")
+                .and_then(Value::as_str)
+                .is_some_and(|u| u.trim_end_matches(')').rsplit([',', ':']).next() == Some(id))
+        })
+        .cloned()
+        .with_context(|| format!("no position with id {id}; see `lugh me positions list`"))
+}
+
+/// `2025-07` → (2025, Some(7)); `2025` → (2025, None).
+pub fn parse_month(s: &str) -> Result<(i64, Option<i64>)> {
+    let s = s.trim();
+    let (y, m) = match s.split_once('-') {
+        Some((y, m)) => (y, Some(m)),
+        None => (s, None),
+    };
+    let year: i64 = y
+        .parse()
+        .ok()
+        .filter(|y| (1900..=2100).contains(y))
+        .with_context(|| format!("'{s}' is not a date like 2025-07"))?;
+    let month = match m {
+        Some(m) => Some(
+            m.parse::<i64>()
+                .ok()
+                .filter(|m| (1..=12).contains(m))
+                .with_context(|| format!("'{s}' has no valid month"))?,
+        ),
+        None => None,
+    };
+    Ok((year, month))
+}
+
+fn date_json((y, m): (i64, Option<i64>)) -> Value {
+    match m {
+        Some(m) => json!({"year": y, "month": m}),
+        None => json!({"year": y}),
+    }
+}
+
+fn date_of(v: &Value) -> Option<(i64, Option<i64>)> {
+    Some((
+        v.get("year")?.as_i64()?,
+        v.get("month").and_then(Value::as_i64),
+    ))
+}
+
+#[derive(Default)]
+pub struct PositionEdit {
+    pub locale: String,
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub geo_urn: Option<String>,
+    pub start: Option<(i64, Option<i64>)>,
+    /// Some(None) = present (no end date).
+    pub end: Option<Option<(i64, Option<i64>)>>,
+}
+
+fn merged(raw: &Value, field: &str, locale: &str, value: &str) -> Value {
+    let mut m = raw
+        .get(field)
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    m.retain(|k, _| !k.starts_with('$'));
+    m.insert(locale.to_string(), json!(value));
+    Value::Object(m)
+}
+
+/// The Rest.li partial-update patch for one position.
+pub fn build_position_patch(raw: &Value, e: &PositionEdit) -> Result<Value> {
+    let mut set = Map::new();
+    if let Some(t) = &e.title {
+        let n = t.chars().count();
+        if n == 0 || n > MAX_POSITION_TITLE {
+            bail!("title is {n} characters; LinkedIn allows 1 to {MAX_POSITION_TITLE}");
+        }
+        set.insert(
+            "multiLocaleTitle".into(),
+            merged(raw, "multiLocaleTitle", &e.locale, t),
+        );
+    }
+    if let Some(d) = &e.description {
+        let n = d.chars().count();
+        if n > MAX_POSITION_DESCRIPTION {
+            bail!("description is {n} characters; LinkedIn allows {MAX_POSITION_DESCRIPTION}. Shorten it by {}", n - MAX_POSITION_DESCRIPTION);
+        }
+        set.insert(
+            "multiLocaleDescription".into(),
+            merged(raw, "multiLocaleDescription", &e.locale, d),
+        );
+    }
+    if let Some(g) = &e.geo_urn {
+        set.insert("geoUrn".into(), json!(g));
+    }
+    if e.start.is_some() || e.end.is_some() {
+        let range = raw.get("dateRange");
+        let start = e
+            .start
+            .or_else(|| range.and_then(|r| r.get("start")).and_then(date_of))
+            .context("this position has no start date; pass --start")?;
+        let end = match e.end {
+            Some(end) => end,
+            None => range.and_then(|r| r.get("end")).and_then(date_of),
+        };
+        if let Some(end) = end {
+            if (end.0, end.1.unwrap_or(12)) < (start.0, start.1.unwrap_or(1)) {
+                bail!("the end date is before the start date");
+            }
+        }
+        let mut r = json!({"start": date_json(start)});
+        if let Some(end) = end {
+            r["end"] = date_json(end);
+        }
+        set.insert("dateRange".into(), r);
+    }
+    if set.is_empty() {
+        bail!("nothing to change: pass --title, --description, --location, --start or --end");
+    }
+    Ok(json!({ "patch": { "$set": set } }))
+}
+
+pub fn update_position(
+    v: &Voyager,
+    urn: &str,
+    version_tag: Option<&str>,
+    patch: &Value,
+) -> Result<()> {
+    let mut path = format!(
+        "/identity/dash/profilePositions/{}",
+        urlencoding::encode(urn)
+    );
+    if let Some(tag) = version_tag {
+        path.push_str(&format!("?versionTag={}", urlencoding::encode(tag)));
+    }
+    v.post_with(&path, patch, &[("x-restli-method", "partial_update")])?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod position_edit_tests {
+    use super::*;
+
+    fn raw() -> Value {
+        json!({"entityUrn": "urn:li:fsd_profilePosition:(ACoAAB,222)",
+               "multiLocaleTitle": {"en_US": "SRE", "$recipeType": "x"},
+               "multiLocaleDescription": {"en_US": "Old"},
+               "dateRange": {"$recipeType": "x", "start": {"$recipeType": "y", "year": 2024, "month": 4},
+                             "end": {"year": 2025, "month": 6}}})
+    }
+
+    #[test]
+    fn merges_locale_and_keeps_others() {
+        let e = PositionEdit {
+            locale: "ja_JP".into(),
+            title: Some("SRE（日本語）".into()),
+            ..Default::default()
+        };
+        let p = build_position_patch(&raw(), &e).unwrap();
+        assert_eq!(
+            p,
+            json!({"patch": {"$set": {"multiLocaleTitle": {"en_US": "SRE", "ja_JP": "SRE（日本語）"}}}})
+        );
+    }
+
+    #[test]
+    fn dates_keep_the_other_end_and_support_present() {
+        let e = PositionEdit {
+            locale: "en_US".into(),
+            start: Some((2024, Some(5))),
+            ..Default::default()
+        };
+        let p = build_position_patch(&raw(), &e).unwrap();
+        assert_eq!(
+            p["patch"]["$set"]["dateRange"],
+            json!({"start": {"year": 2024, "month": 5}, "end": {"year": 2025, "month": 6}})
+        );
+        let e = PositionEdit {
+            locale: "en_US".into(),
+            end: Some(None),
+            ..Default::default()
+        };
+        let p = build_position_patch(&raw(), &e).unwrap();
+        assert_eq!(
+            p["patch"]["$set"]["dateRange"],
+            json!({"start": {"year": 2024, "month": 4}})
+        );
+        let e = PositionEdit {
+            locale: "en_US".into(),
+            end: Some(Some((2023, Some(1)))),
+            ..Default::default()
+        };
+        assert!(build_position_patch(&raw(), &e)
+            .unwrap_err()
+            .to_string()
+            .contains("before the start"));
+    }
+
+    #[test]
+    fn limits_are_errors_not_truncation() {
+        let e = PositionEdit {
+            locale: "en_US".into(),
+            description: Some("x".repeat(2001)),
+            ..Default::default()
+        };
+        let err = build_position_patch(&raw(), &e).unwrap_err().to_string();
+        assert!(err.contains("2001 characters") && err.contains("by 1"));
+        let e = PositionEdit {
+            locale: "en_US".into(),
+            description: Some("あ".repeat(2000)),
+            ..Default::default()
+        };
+        assert!(
+            build_position_patch(&raw(), &e).is_ok(),
+            "limit counts characters, not bytes"
+        );
+        assert!(build_position_patch(&raw(), &PositionEdit::default()).is_err());
+    }
+
+    #[test]
+    fn months() {
+        assert_eq!(parse_month("2025-07").unwrap(), (2025, Some(7)));
+        assert_eq!(parse_month("2025").unwrap(), (2025, None));
+        assert!(parse_month("2025-13").is_err());
+        assert!(parse_month("July").is_err());
+    }
+}
