@@ -118,16 +118,27 @@ pub fn mark_read(v: &Voyager, id: &str) -> Result<()> {
 }
 
 /// `ACoAA…` member id for a public id (the part after linkedin.com/in/).
+/// The legacy `identity/profiles/{id}/profileView` endpoint now answers 410.
 pub fn member_id_of(v: &Voyager, public_id: &str) -> Result<String> {
     let public_id = public_id_from(public_id);
     let res = v.get(&format!(
-        "/identity/profiles/{}/profileView",
+        "/identity/dash/profiles?q=memberIdentity&memberIdentity={}",
         urlencoding::encode(&public_id)
     ))?;
-    let urn = find(&res, "miniProfile")
-        .and_then(|m| find_str(m, "entityUrn"))
-        .context("could not find that member's id")?;
-    Ok(urn_id(urn).to_string())
+    member_id_from(&res)
+        .with_context(|| format!("LinkedIn has no member with public id '{public_id}'"))
+}
+
+pub fn member_id_from(res: &Value) -> Option<String> {
+    res.get("elements")?
+        .as_array()?
+        .iter()
+        .find_map(|e| {
+            e.get("entityUrn")?
+                .as_str()
+                .filter(|u| u.starts_with("urn:li:fsd_profile:"))
+        })
+        .map(|u| urn_id(u).to_string())
 }
 
 /// `https://www.linkedin.com/in/jane-doe/` → `jane-doe`
@@ -353,6 +364,13 @@ mod tests {
         let m = parse_events(&res);
         assert_eq!(m.len(), 2);
         assert_eq!(m[0].from, "B");
+    }
+
+    #[test]
+    fn member_id_from_dash_profile() {
+        let res = json!({"elements": [{"entityUrn": "urn:li:fsd_profile:ACoAAX", "publicIdentifier": "jane"}]});
+        assert_eq!(member_id_from(&res).as_deref(), Some("ACoAAX"));
+        assert_eq!(member_id_from(&json!({"elements": []})), None);
     }
 
     #[test]

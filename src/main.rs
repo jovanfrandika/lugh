@@ -1383,8 +1383,20 @@ fn inv_cmd(mut v: Voyager, json: bool, c: InvCmd) -> Result<()> {
             }
             if accept {
                 println!("Accepted {}'s invitation as {}.", inv.from_name, who(&v));
-                if let Some(id) = &inv.from_public_id {
-                    println!("Reply: lugh messages send --to {id} -t \"…\"");
+                // A note with the invitation becomes a conversation; reply there.
+                let existing = if inv.message.is_some() {
+                    messages::list(&v).ok().and_then(|cs| {
+                        cs.into_iter().find(|c| {
+                            c.participants.len() == 1 && c.participants[0] == inv.from_name
+                        })
+                    })
+                } else {
+                    None
+                };
+                match (existing, &inv.from_public_id) {
+                    (Some(c), _) => println!("Reply: lugh messages send {} -t \"…\"", c.id),
+                    (None, Some(id)) => println!("Message: lugh messages send --to {id} -t \"…\""),
+                    (None, None) => {}
                 }
             } else {
                 println!("Ignored {}'s invitation.", inv.from_name);
