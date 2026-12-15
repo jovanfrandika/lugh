@@ -134,9 +134,9 @@ lugh me update --locale ja_JP --first-name 太郎 --last-name 山田 --dry-run
 ```sh
 lugh me positions list                    # id, company, dates, per-language title/location/description
 lugh me positions list --locale ja_JP
-lugh me positions update 2673604959 --title "Site Reliability Engineer" --start 2025-07 --end present
-lugh me positions update 2673604959 --locale ja_JP --title "サイト信頼性エンジニア" --description-file sre.ja.md
-lugh me positions update 2368623801 --location "Tokyo, Japan" --dry-run   # prints the exact request
+lugh me positions update 1234567890 --title "Site Reliability Engineer" --start 2025-07 --end present
+lugh me positions update 1234567890 --locale ja_JP --title "サイト信頼性エンジニア" --description-file sre.ja.md
+lugh me positions update 1234567891 --location "Tokyo, Japan" --dry-run   # prints the exact request
 ```
 
 Positions are picked by id, so two positions at the same company stay separate. Title and
@@ -180,7 +180,7 @@ lugh messages mark-read 2-YWJjZGVm
 
 ```sh
 lugh invitations list                     # who, their headline, and the note they wrote
-lugh invitations accept 7533101552710893568   # or their public id, profile URL, or name
+lugh invitations accept 7000000000000000000   # or their public id, profile URL, or name
 lugh invitations ignore "Jane Doe" --dry-run
 ```
 
