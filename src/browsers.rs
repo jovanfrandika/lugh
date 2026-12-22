@@ -300,26 +300,61 @@ mod mac {
     const HOSTS: &str =
         "host_key IN ('.linkedin.com','linkedin.com','www.linkedin.com','.www.linkedin.com')";
 
-    fn has_li_at(db: &Path) -> bool {
-        let Ok(copy) = TempCopy::new(db) else {
-            return false;
-        };
-        sqlite_json(
+    /// (li_at cookies, all linkedin.com cookies) in a cookie database.
+    fn count_linkedin(db: &Path) -> Result<(i64, i64)> {
+        let copy = TempCopy::new(db)?;
+        let rows = sqlite_json(
             &copy.db(),
-            &format!("SELECT count(*) AS n FROM cookies WHERE {HOSTS} AND name='li_at'"),
-        )
-        .ok()
-        .and_then(|rows| rows.first()?.get("n")?.as_i64())
-        .is_some_and(|n| n > 0)
+            &format!("SELECT sum(name='li_at') AS li_at, count(*) AS n FROM cookies WHERE {HOSTS}"),
+        )?;
+        let get = |k: &str| {
+            rows.first()
+                .and_then(|r| r.get(k))
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0)
+        };
+        Ok((get("li_at"), get("n")))
     }
 
+    /// Browser profiles signed in to LinkedIn. When there are none, the error
+    /// says what was found in each profile, so "signed out" and "could not
+    /// read" look different.
     pub fn find(b: Browser) -> Result<Vec<Found>> {
         let root = root(b)?;
-        Ok(profiles(&root)
-            .into_iter()
-            .filter(|(dir, _)| cookie_db(&root.join(dir)).is_some_and(|db| has_li_at(&db)))
-            .map(|(dir, label)| Found { dir, label })
-            .collect())
+        let mut found = Vec::new();
+        let mut notes = Vec::new();
+        let all = profiles(&root);
+        for (dir, label) in &all {
+            let name = format!("\"{label}\" ({dir})");
+            let Some(db) = cookie_db(&root.join(dir)) else {
+                notes.push(format!("{name}: no cookie file"));
+                continue;
+            };
+            match count_linkedin(&db) {
+                Ok((li_at, _)) if li_at > 0 => found.push(Found {
+                    dir: dir.clone(),
+                    label: label.clone(),
+                }),
+                Ok((_, 0)) => notes.push(format!("{name}: no linkedin.com cookies")),
+                Ok((_, n)) => notes.push(format!(
+                    "{name}: {n} linkedin.com cookies but no li_at, so it is signed out"
+                )),
+                Err(e) => notes.push(format!("{name}: could not read {}: {e:#}", db.display())),
+            }
+        }
+        if found.is_empty() {
+            if all.is_empty() {
+                bail!("found no {} profiles in {}", b.name(), root.display());
+            }
+            bail!(
+                "no {} profile is signed in to linkedin.com. What lugh found:\n  {}\n\
+                 Sign in to linkedin.com in {} (or pick the browser you use with --browser), then run this again",
+                b.name(),
+                notes.join("\n  "),
+                b.name()
+            );
+        }
+        Ok(found)
     }
 
     fn keychain_key(b: Browser) -> Result<[u8; 16]> {
