@@ -956,7 +956,8 @@ fn jobs_cmd(
                 };
                 println!("{:>2}. [{}] {title}{company}", i + 1, t.status.as_str());
                 println!(
-                    "    {}{}",
+                    "    id {} · {}{}",
+                    t.id,
                     fmt_ms(t.updated as i64 * 1000),
                     t.note
                         .as_deref()
@@ -1086,6 +1087,17 @@ fn run_search(
     } else {
         outcome.cards
     };
+    let mut cards = cards;
+    if a.recent {
+        // LinkedIn's signed-in search doesn't always honour the date sort, so
+        // order what came back newest first (undated last; ISO dates sort as text).
+        cards.sort_by(|x, y| {
+            y.posted
+                .is_some()
+                .cmp(&x.posted.is_some())
+                .then(y.posted.cmp(&x.posted))
+        });
+    }
     if let Some(why) = &stopped {
         eprintln!(
             "warning: stopped early with {} of {} jobs: {why}\n         Showing what was found; try again in a minute for more.",
@@ -1281,9 +1293,11 @@ fn watch_cmd(
                 names
             };
             if names.is_empty() {
-                bail!(
-                    "no watches yet. Add one: lugh jobs watch add sre-tokyo sre -l Tokyo --recent"
-                );
+                if json {
+                    return print_json(&serde_json::json!({}));
+                }
+                println!("No watches yet. Add one: lugh jobs watch add sre-tokyo sre -l \"Tokyo, Japan\" --recent");
+                return Ok(());
             }
             let mut shown: Vec<jobs::JobCard> = Vec::new();
             let mut out = serde_json::Map::new();
@@ -1297,15 +1311,19 @@ fn watch_cmd(
                     .and_then(|a| run_search(store, pick, client, true, &a))
                     .with_context(|| format!("watch '{name}'"))?;
                 let total = cards.len();
-                let new = book.take_new(name, cards);
+                let (new, hidden) = book.take_new(name, cards);
                 book.save_watches()?;
                 if json {
                     out.insert(name.clone(), serde_json::json!(with_status(&new, &book)));
                 } else {
+                    let hidden = match hidden {
+                        0 => String::new(),
+                        n => format!(", {n} you already marked left out"),
+                    };
                     if first {
-                        println!("== {name}: first run, {} jobs ==", new.len());
+                        println!("== {name}: first run, {} jobs{hidden} ==", new.len());
                     } else {
-                        println!("== {name}: {} new of {total} ==", new.len());
+                        println!("== {name}: {} new of {total}{hidden} ==", new.len());
                     }
                     print_cards(&new, &book, shown.len());
                     println!();

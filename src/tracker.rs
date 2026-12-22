@@ -154,9 +154,9 @@ impl Book {
         write_private(&self.dir.join("last.json"), &serde_json::to_vec(cards)?)
     }
 
-    /// Cards in `cards` not shown by this watch before (and not marked by you),
-    /// remembering all of them as seen.
-    pub fn take_new(&mut self, watch: &str, cards: Vec<JobCard>) -> Vec<JobCard> {
+    /// Cards in `cards` not shown by this watch before, remembering all of them
+    /// as seen. Jobs you marked are left out; the second value counts those.
+    pub fn take_new(&mut self, watch: &str, cards: Vec<JobCard>) -> (Vec<JobCard>, usize) {
         let marked: Vec<String> = cards
             .iter()
             .filter(|c| self.jobs.contains_key(&c.id))
@@ -164,12 +164,15 @@ impl Book {
             .collect();
         let w = self.watches.entry(watch.to_string()).or_default();
         let mut new = Vec::new();
+        let mut hidden = 0;
         for c in cards {
             if w.seen.contains(&c.id) {
                 continue;
             }
             w.seen.push(c.id.clone());
-            if !marked.contains(&c.id) {
+            if marked.contains(&c.id) {
+                hidden += 1;
+            } else {
                 new.push(c);
             }
         }
@@ -178,7 +181,7 @@ impl Book {
             w.seen.drain(..extra);
         }
         w.last_run = Some(now());
-        new
+        (new, hidden)
     }
 }
 
@@ -226,12 +229,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut b = Book::open(dir.path().to_path_buf()).unwrap();
         b.mark("3", Status::Ignored, None, None);
-        let first = b.take_new("sre", vec![card("1"), card("2"), card("3")]);
+        let (first, hidden) = b.take_new("sre", vec![card("1"), card("2"), card("3")]);
+        assert_eq!(hidden, 1);
         assert_eq!(
             first.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
             ["1", "2"]
         );
-        let second = b.take_new("sre", vec![card("2"), card("4")]);
+        let (second, _) = b.take_new("sre", vec![card("2"), card("4")]);
         assert_eq!(second.len(), 1);
         assert_eq!(second[0].id, "4");
         b.save_watches().unwrap();
