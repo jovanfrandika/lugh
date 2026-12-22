@@ -4,9 +4,11 @@
 //!   profile's session cookies, the same way the LinkedIn website does.
 //! * [`guest_agent`] is a plain agent for the public, signed-out job pages.
 
-use crate::store::Profile;
+use crate::cookies::Jar;
+use crate::store::{Profile, Store};
 use anyhow::{anyhow, bail, Result};
 use serde_json::Value;
+use std::cell::{Cell, Ref, RefCell};
 use std::io::Read;
 use std::time::Duration;
 
@@ -54,7 +56,11 @@ pub fn debug(msg: &str) {
 
 pub struct Voyager {
     agent: ureq::Agent,
-    profile: Profile,
+    profile: RefCell<Profile>,
+    /// Where refreshed cookies are saved; None keeps them in memory only.
+    store: Option<Store>,
+    /// Set once this run has re-read the browser, so it happens at most once.
+    refreshed: Cell<bool>,
     /// Print mutating requests instead of sending them.
     pub dry_run: bool,
 }
@@ -65,6 +71,7 @@ pub enum Accept {
 }
 
 impl Voyager {
+    /// A session whose cookie updates are not saved (e.g. checking new cookies).
     pub fn new(profile: Profile) -> Self {
         let agent = ureq::AgentBuilder::new()
             .timeout(Duration::from_secs(30))
@@ -72,13 +79,24 @@ impl Voyager {
             .build();
         Self {
             agent,
-            profile,
+            profile: RefCell::new(profile),
+            store: None,
+            refreshed: Cell::new(false),
             dry_run: false,
         }
     }
 
-    pub fn profile(&self) -> &Profile {
-        &self.profile
+    /// A session that saves LinkedIn's cookie updates back to the profile, and
+    /// re-reads the browser once if the session has expired.
+    pub fn saved(profile: Profile, store: &Store) -> Self {
+        Self {
+            store: Some(store.clone()),
+            ..Self::new(profile)
+        }
+    }
+
+    pub fn profile(&self) -> Ref<'_, Profile> {
+        self.profile.borrow()
     }
 
     pub fn url(path: &str) -> String {
@@ -91,19 +109,17 @@ impl Voyager {
     }
 
     fn request(&self, method: &str, url: &str, accept: Accept) -> ureq::Request {
-        let csrf = self.profile.jsessionid.trim_matches('"');
-        let cookie = match &self.profile.cookie {
+        let p = self.profile.borrow();
+        let csrf = p.jsessionid.trim_matches('"').to_string();
+        let cookie = match &p.cookie {
             Some(c) => c.clone(),
-            None => format!("li_at={}; JSESSIONID=\"{csrf}\"", self.profile.li_at),
+            None => format!("li_at={}; JSESSIONID=\"{csrf}\"", p.li_at),
         };
         self.agent
             .request(method, url)
-            .set(
-                "user-agent",
-                self.profile.user_agent.as_deref().unwrap_or(UA),
-            )
+            .set("user-agent", p.user_agent.as_deref().unwrap_or(UA))
             .set("cookie", &cookie)
-            .set("csrf-token", csrf)
+            .set("csrf-token", &csrf)
             .set("x-restli-protocol-version", "2.0.0")
             .set("x-li-lang", "en_US")
             .set(
@@ -122,7 +138,11 @@ impl Voyager {
     pub fn get_with(&self, path: &str, accept: Accept) -> Result<Value> {
         let url = Self::url(path);
         debug(&format!("GET {url}"));
-        self.finish(self.request("GET", &url, accept).call())
+        let accept = || match accept {
+            Accept::Json => Accept::Json,
+            Accept::Normalized => Accept::Normalized,
+        };
+        self.retrying(|| self.finish(self.request("GET", &url, accept()).call()))
     }
 
     pub fn post(&self, path: &str, body: &Value) -> Result<Value> {
@@ -140,13 +160,18 @@ impl Voyager {
             return Ok(Value::Null);
         }
         debug(&format!("POST {url}"));
-        let mut req = self
-            .request("POST", &url, Accept::Json)
-            .set("content-type", "application/json; charset=UTF-8");
-        for (k, v) in headers {
-            req = req.set(k, v);
-        }
-        self.finish(req.send_string(&body.to_string()))
+        let body = body.to_string();
+        // A rejected session (302/401/403) means LinkedIn did not act on the
+        // request, so sending it again after a refresh is safe.
+        self.retrying(|| {
+            let mut req = self
+                .request("POST", &url, Accept::Json)
+                .set("content-type", "application/json; charset=UTF-8");
+            for (k, v) in headers {
+                req = req.set(k, v);
+            }
+            self.finish(req.send_string(&body))
+        })
     }
 
     /// PUT raw bytes, e.g. to an upload URL LinkedIn handed out.
@@ -159,16 +184,125 @@ impl Voyager {
             return Ok(());
         }
         debug(&format!("PUT {url}"));
-        self.finish(
-            self.request("PUT", url, Accept::Json)
-                .set("content-type", content_type)
-                .send_bytes(bytes),
-        )
+        self.retrying(|| {
+            self.finish(
+                self.request("PUT", url, Accept::Json)
+                    .set("content-type", content_type)
+                    .send_bytes(bytes),
+            )
+        })
         .map(|_| ())
     }
 
+    /// Run a request; if the session was rejected and the profile came from a
+    /// browser, read the browser's cookies again and retry once.
+    fn retrying(&self, send: impl Fn() -> Result<Value>) -> Result<Value> {
+        match send() {
+            Err(e) if is_not_signed_in(&e) && self.can_refresh() => match self.refresh() {
+                Ok(()) => send(),
+                Err(why) => Err(anyhow!(
+                    "{e:#}\nlugh also tried reading the browser again: {why:#}"
+                )),
+            },
+            r => r,
+        }
+    }
+
+    fn can_refresh(&self) -> bool {
+        !self.refreshed.get() && self.profile.borrow().source.is_some()
+    }
+
+    /// Replace the session with the browser's current cookies, after checking
+    /// they still belong to the same LinkedIn member.
+    fn refresh(&self) -> Result<()> {
+        self.refreshed.set(true);
+        let old = self.profile.borrow().clone();
+        let Some(src) = old.source.clone() else {
+            bail!("profile '{}' was not added from a browser", old.name);
+        };
+        let s = crate::browsers::read(&src)?;
+        let where_ = format!("{} profile \"{}\"", src.browser.name(), src.profile_dir);
+        if s.li_at == old.li_at {
+            bail!(
+                "{where_} has the same expired session. Open linkedin.com there, sign in if asked, \
+                 then run the command again"
+            );
+        }
+        {
+            let mut p = self.profile.borrow_mut();
+            p.li_at = s.li_at;
+            p.jsessionid = s.jsessionid;
+            p.cookie = Some(s.cookie);
+            p.user_agent = s.user_agent;
+        }
+        let who = crate::me::whoami(self);
+        let same = match (&who, &old.member_id) {
+            (Ok(id), Some(m)) => &id.member_id == m,
+            (Ok(_), None) => true,
+            (Err(_), _) => false,
+        };
+        if !same {
+            *self.profile.borrow_mut() = old.clone();
+            return Err(match who {
+                Ok(id) => anyhow!(
+                    "{where_} is now signed in as {} ({}), not this profile's account; \
+                     not switching. To use that account here, run `lugh profile add {} --browser {} --browser-profile \"{}\"`",
+                    id.name,
+                    id.public_id,
+                    old.name,
+                    format!("{:?}", src.browser).to_lowercase(),
+                    src.profile_dir
+                ),
+                Err(e) => anyhow!("{where_}'s session doesn't work either: {e:#}"),
+            });
+        }
+        if let Some(store) = &self.store {
+            store.save_session(&self.profile.borrow())?;
+        }
+        eprintln!("Refreshed '{}' from {where_}.", old.name);
+        Ok(())
+    }
+
+    /// Merge LinkedIn's `Set-Cookie` updates into the session, and save them.
+    fn keep_cookies(&self, resp: &ureq::Response) {
+        if !resp.get_url().starts_with(BASE) {
+            return;
+        }
+        let set: Vec<&str> = resp.all("set-cookie");
+        if set.is_empty() {
+            return;
+        }
+        let mut p = self.profile.borrow_mut();
+        let mut jar = match &p.cookie {
+            Some(c) => Jar::parse(c),
+            None => Jar::parse(&format!(
+                "li_at={}; JSESSIONID=\"{}\"",
+                p.li_at, p.jsessionid
+            )),
+        };
+        if !jar.apply(&set) {
+            return;
+        }
+        // Never save a session without its two essential cookies.
+        let (Some(li_at), Some(js)) = (
+            jar.get("li_at").map(str::to_string),
+            jar.get_unquoted("JSESSIONID").map(str::to_string),
+        ) else {
+            return;
+        };
+        p.li_at = li_at;
+        p.jsessionid = js;
+        p.cookie = Some(jar.header());
+        debug("LinkedIn updated the session cookies");
+        if let Some(store) = &self.store {
+            if let Err(e) = store.save_session(&p) {
+                debug(&format!("could not save updated cookies: {e:#}"));
+            }
+        }
+    }
+
     fn finish(&self, r: std::result::Result<ureq::Response, ureq::Error>) -> Result<Value> {
-        let name = &self.profile.name;
+        let name = self.profile.borrow().name.clone();
         match r {
             Ok(resp) => {
                 let status = resp.status();
@@ -182,20 +316,14 @@ impl Voyager {
                     } else {
                         "it is not signed in"
                     };
-                    let hint = if self.profile.cookie.is_none() {
-                        format!(
-                            "If fresh cookies fail the same way, import the whole browser request instead: \
-                             `pbpaste | lugh profile add {name} --from-curl`"
-                        )
-                    } else {
-                        format!("Copy a fresh request and run `lugh profile add {name} --from-curl` again")
-                    };
                     return Err(NotSignedIn(format!(
                         "profile '{name}': {why} (HTTP {status}). \
-                         The browser session may have been signed out. {hint}"
+                         The browser session may have been signed out. {}",
+                        self.fix_hint()
                     ))
                     .into());
                 }
+                self.keep_cookies(&resp);
                 let mut body = String::new();
                 resp.into_reader()
                     .take(32 * 1024 * 1024)
@@ -218,9 +346,9 @@ impl Voyager {
                     .unwrap_or_default();
                 match code {
                     401 | 403 => Err(NotSignedIn(format!(
-                        "LinkedIn rejected the session for profile '{name}' (HTTP {code}). \
-                         Refresh it with `lugh profile add {name}`{}",
-                        suffix(&detail)
+                        "LinkedIn rejected the session for profile '{name}' (HTTP {code}){}. {}",
+                        suffix(&detail),
+                        self.fix_hint()
                     ))
                     .into()),
                     429 | 999 => bail!("LinkedIn is rate-limiting this account (HTTP {code}); slow down and retry later"),
@@ -228,6 +356,23 @@ impl Voyager {
                 }
             }
             Err(e) => Err(e.into()),
+        }
+    }
+
+    /// The one command that fixes an expired session for this profile.
+    fn fix_hint(&self) -> String {
+        let p = self.profile.borrow();
+        let name = &p.name;
+        match &p.source {
+            Some(src) => format!(
+                "Sign in to linkedin.com in {} (profile \"{}\"), then run the command again",
+                src.browser.name(),
+                src.profile_dir
+            ),
+            None => format!(
+                "Refresh it with `lugh profile add {name} --browser brave` (reads the browser's \
+                 session and keeps it fresh from then on), or `pbpaste | lugh profile add {name} --from-curl`"
+            ),
         }
     }
 }

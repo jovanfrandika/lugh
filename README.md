@@ -3,7 +3,8 @@
 LinkedIn from the terminal. A small Rust binary (~5 MB, no browser, no runtime).
 
 - **Profiles**: sign in several LinkedIn accounts and use any of them at the same time
-- **Jobs**: search by keywords, location and description, read postings, get the link to apply
+- **Jobs**: search by keywords, location and description, read postings, get the link to apply;
+  save searches that show only new jobs, and keep track of where you applied
 - **Resume**: upload a resume to your account
 - **Profile i18n**: edit name, headline and About for each language your profile is published in
 - **Posts**: comment on and react to other people's posts
@@ -17,16 +18,51 @@ LinkedIn from the terminal. A small Rust binary (~5 MB, no browser, no runtime).
 ## Install
 
 ```sh
-brew install jovanfrandika/tap/lugh      # once a release is published
+brew install jovanfrandika/tap/lugh      # installs tab completion too
 # or
 cargo install --git https://github.com/jovanfrandika/lugh
+```
+
+Tab completion completes commands, options, profile names and watch names. Homebrew sets
+it up; otherwise add one line to your shell's startup file:
+
+```sh
+echo 'source <(COMPLETE=zsh lugh)' >> ~/.zshrc       # zsh
+echo 'source <(COMPLETE=bash lugh)' >> ~/.bashrc     # bash
+echo 'COMPLETE=fish lugh | source' >> ~/.config/fish/config.fish   # fish
 ```
 
 ## Profiles: many accounts at once
 
 lugh signs in with your browser's session. It never sees your password, so 2FA and
-login challenges are not an issue. LinkedIn checks the session token against the
-browser's other cookies and its User-Agent, so import the whole request:
+login challenges are not an issue.
+
+### From your browser (macOS)
+
+Sign in to linkedin.com in Brave, Chrome, Edge, Arc or Chromium, then:
+
+```sh
+lugh profile add work --browser brave
+lugh profile add personal --browser brave --browser-profile "Personal"
+```
+
+lugh reads the LinkedIn cookies from that browser profile. The first time, macOS asks
+whether lugh may use the browser's "Safe Storage" key; enter your login password and
+choose **Always Allow**. A Homebrew upgrade replaces the binary, so macOS asks once more.
+
+The profile then looks after itself. LinkedIn's cookie updates are saved as they arrive,
+and when LinkedIn ends the session lugh reads the browser again and retries the command.
+It refuses to switch if that browser profile is now signed in as someone else. Use one
+browser profile per LinkedIn account; `--browser-profile` takes its name from the
+browser's profile menu, or its folder (`Default`, `Profile 1`).
+
+Only `linkedin.com` cookies are read, and they're stored like any other lugh profile
+(below). This hasn't been tried on a live account yet.
+
+### Copying a request (any OS)
+
+LinkedIn checks the session token against the browser's other cookies and its
+User-Agent, so import the whole request:
 
 1. Sign in to linkedin.com as the account. Use a separate private window, or a separate
    browser profile, for each account.
@@ -39,7 +75,7 @@ lugh profile add personal --from-curl
 lugh profile list              # * marks the default
 lugh profile use personal      # change the default
 lugh profile location "Tokyo, Japan"   # default for `jobs search` on this profile
-lugh profile status --all      # are all sessions still signed in?
+lugh profile status --all      # are all sessions still signed in? (refreshes browser ones)
 lugh profile remove work
 ```
 
@@ -59,7 +95,8 @@ lugh messages list --all-profiles     # one inbox view for every account
 Cookies are stored in `~/Library/Application Support/lugh` (macOS),
 `~/.config/lugh` (Linux) or `%APPDATA%\lugh` (Windows). Set `LUGH_HOME` to use another
 folder. The files are readable only by you (mode 0600). Signing out on linkedin.com
-invalidates the cookies; run `lugh profile add <name>` again to refresh them.
+invalidates the cookies. A profile added with `--browser` refreshes itself; for others,
+run `lugh profile add <name>` again.
 
 ## Jobs
 
@@ -77,6 +114,7 @@ lugh jobs search engineer -c apple -l "Tokyo, Japan"    # only jobs at Apple
 # filter on the job description itself (all --desc-has must match, no --desc-not may)
 lugh jobs search backend -l Indonesia --desc-has golang --desc-has kubernetes --desc-not php
 
+lugh jobs show 3                          # number 3 from the last list
 lugh jobs show 4488519893                 # full description, criteria, apply link
 lugh jobs show "https://www.linkedin.com/jobs/view/senior-rust-engineer-4488519893"
 lugh jobs apply 4488519893                # print the apply link and open it in the browser
@@ -105,6 +143,40 @@ Filters: `--posted 24h|week|month|<seconds>`, `--remote`, `--hybrid`, `--onsite`
 Signed in, `show` and `apply` give the company's own application URL for jobs that
 are applied for off LinkedIn. Signed out you get the LinkedIn posting, which forwards
 you to it. Easy Apply jobs open on LinkedIn.
+
+`show`, `apply`, `mark` and `unmark` take a number from the last list printed (by
+`search`, `watch` or `tracked`), a job id, or a job URL.
+
+### Watching a search
+
+Save a search under a name; each run then shows only jobs it hasn't shown you before.
+
+```sh
+lugh jobs watch add sre-tokyo sre -l "Tokyo, Japan" --recent
+lugh jobs watch add rust-remote rust --remote --posted week
+lugh jobs watch                    # run every watch: only new jobs
+lugh jobs watch run sre-tokyo      # just this one
+lugh jobs watch list
+lugh jobs watch remove rust-remote
+```
+
+A watch takes the same arguments as `jobs search`. Jobs you have marked (below) are
+left out of watch results.
+
+### Tracking applications
+
+```sh
+lugh jobs mark 2 applied --note "referred by Aiko"
+lugh jobs mark 5 ignored           # not interested: hidden from watches
+lugh jobs tracked                  # everything, most recent first
+lugh jobs tracked --status applied
+lugh jobs unmark 2
+```
+
+Statuses: `saved`, `applied`, `interviewing`, `offer`, `rejected`, `ignored`. Search
+results show the status next to jobs you marked, so you don't apply twice. After
+`lugh jobs apply`, lugh reminds you to mark the job. All of this is kept on your
+computer, per profile, and is never sent to LinkedIn.
 
 ## Resume
 
@@ -199,16 +271,17 @@ from DevTools → Network and set `LUGH_QUERY_CONVERSATIONS` to its `queryId` va
 
 ## Caveats
 
-- Signed-out job search, job details and apply links are tested against live LinkedIn.
-  Signed-in job search follows the endpoint used by other open-source clients and falls
-  back to signed-out search if it fails.
-- Sign-in checks, messages, comments, reactions, profile updates and resume upload use
-  LinkedIn's undocumented internal API. LinkedIn changes it without notice. Messaging,
-  sign-in and reactions follow endpoints used by other open-source clients. Profile
-  editing, commenting and resume upload are best-effort. Try them with `--dry-run`
-  first, and open an issue with the `LUGH_DEBUG=1` output if one fails.
+- Tried on a live account: job search (signed in and out), job details and apply links,
+  the inbox, reading threads, replying in an existing conversation, invitations, and
+  editing your headline, positions and a new profile language.
+- Not yet tried on a live account: reading the session from a browser (`--browser`) and
+  refreshing it, the first message to someone with `messages send --to`, comments,
+  reactions and resume upload. Try them with `--dry-run` where there is one, and open an
+  issue with the `LUGH_DEBUG=1` output if one fails.
+- Everything except signed-out job search uses LinkedIn's undocumented internal API,
+  which LinkedIn changes without notice.
 - Be gentle: LinkedIn rate-limits and may restrict accounts that act like bots. lugh
-  backs off on HTTP 429 and spaces out description checks.
+  backs off on HTTP 429, spaces out description checks and waits between watches.
 
 ## Development
 

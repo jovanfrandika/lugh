@@ -12,6 +12,7 @@ categories = ["command-line-utilities"]
 [dependencies]
 anyhow = "1.0.105"
 clap = { version = "4.5.61", features = ["derive", "env"] }
+clap_complete = { version = "4.6.12", features = ["unstable-dynamic"] }
 dirs = "7.0.0"
 ego-tree = "0.11"
 rpassword = "7.4.0"
@@ -26,3 +27,10 @@ tempfile = "3.27.0"
 
 [target."cfg(unix)".dependencies]
 libc = "0.2.191"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+aes = "0.9.4"
+cbc = { version = "0.2.1", features = ["alloc"] }
+pbkdf2 = "0.13.0"
+security-framework = "3.7.0"
+sha1 = "0.11.0"

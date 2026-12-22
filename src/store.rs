@@ -39,6 +39,27 @@ pub struct Profile {
     /// The browser's User-Agent, when imported with `--from-curl`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_agent: Option<String>,
+    /// The browser profile the cookies were read from with `--browser`; lugh
+    /// reads it again when the session expires.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<crate::browsers::Source>,
+}
+
+impl Profile {
+    pub fn new(name: &str) -> Self {
+        Profile {
+            name: name.to_string(),
+            li_at: String::new(),
+            jsessionid: String::new(),
+            display_name: None,
+            public_id: None,
+            member_id: None,
+            location: None,
+            cookie: None,
+            user_agent: None,
+            source: None,
+        }
+    }
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -47,6 +68,7 @@ struct Config {
     default: Option<String>,
 }
 
+#[derive(Clone)]
 pub struct Store {
     root: PathBuf,
 }
@@ -149,6 +171,20 @@ impl Store {
         self.save_config(&c)
     }
 
+    /// Store fresh session cookies, keeping everything else in the saved profile
+    /// (it may have changed since this command started).
+    pub fn save_session(&self, p: &Profile) -> Result<()> {
+        let mut saved = self.get(&p.name).unwrap_or_else(|_| p.clone());
+        saved.li_at = p.li_at.clone();
+        saved.jsessionid = p.jsessionid.clone();
+        saved.cookie = p.cookie.clone();
+        saved.user_agent = p.user_agent.clone();
+        write_private(
+            &self.profile_path(&p.name),
+            &serde_json::to_vec_pretty(&saved)?,
+        )
+    }
+
     /// The profile a command runs as: `--profile`/`LUGH_PROFILE`, else the default.
     pub fn resolve(&self, requested: Option<&str>) -> Result<Profile> {
         match requested {
@@ -225,15 +261,9 @@ mod tests {
 
     fn profile(name: &str) -> Profile {
         Profile {
-            name: name.into(),
             li_at: "AQE".into(),
             jsessionid: "ajax:1".into(),
-            display_name: None,
-            public_id: None,
-            member_id: None,
-            location: None,
-            cookie: None,
-            user_agent: None,
+            ..Profile::new(name)
         }
     }
 
@@ -262,6 +292,25 @@ mod tests {
             .permissions()
             .mode();
         assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[test]
+    fn save_session_keeps_other_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::at(dir.path().to_path_buf()).unwrap();
+        s.save(&profile("w")).unwrap();
+        let mut stale = s.get("w").unwrap();
+        let mut newer = stale.clone();
+        newer.location = Some("Tokyo".into());
+        s.save(&newer).unwrap();
+        stale.cookie = Some("li_at=NEW".into());
+        stale.li_at = "NEW".into();
+        s.save_session(&stale).unwrap();
+        let got = s.get("w").unwrap();
+        assert_eq!(
+            (got.li_at.as_str(), got.location.as_deref()),
+            ("NEW", Some("Tokyo"))
+        );
     }
 
     #[test]

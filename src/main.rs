@@ -1,5 +1,7 @@
 mod browser;
+mod browsers;
 mod client;
+mod cookies;
 mod html;
 mod invitations;
 mod jobs;
@@ -9,10 +11,12 @@ mod places;
 mod posts;
 mod resume;
 mod store;
+mod tracker;
 mod util;
 
 use anyhow::{bail, Context, Result};
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
+use clap_complete::engine::{ArgValueCandidates, CompletionCandidate};
 use client::Voyager;
 use std::path::PathBuf;
 use store::{Profile, Store};
@@ -24,7 +28,7 @@ use util::{fmt_ms, print_json};
 #[command(name = "lugh", version, propagate_version = true)]
 struct Cli {
     /// Profile to act as (defaults to the one set with `lugh profile use`)
-    #[arg(short, long, global = true, env = "LUGH_PROFILE")]
+    #[arg(short, long, global = true, env = "LUGH_PROFILE", add = ArgValueCandidates::new(profile_names))]
     profile: Option<String>,
 
     /// Print machine-readable JSON
@@ -64,10 +68,19 @@ enum Cmd {
 
 #[derive(Subcommand)]
 enum ProfileCmd {
-    /// Sign in a profile by pasting its browser session cookies
+    /// Sign in a profile: read it from your browser (--browser), or paste its cookies
     #[command(alias = "login")]
     Add {
+        #[arg(add = ArgValueCandidates::new(profile_names))]
         name: String,
+        /// Read the LinkedIn session from this browser on macOS. The profile then
+        /// refreshes itself from the browser when LinkedIn ends the session
+        #[arg(long, value_enum, conflicts_with_all = ["li_at", "jsessionid", "from_curl"])]
+        browser: Option<browsers::Browser>,
+        /// Which browser profile (its menu name or folder, e.g. "Work" or "Profile 1");
+        /// needed only when several are signed in to LinkedIn
+        #[arg(long, requires = "browser")]
+        browser_profile: Option<String>,
         /// The `li_at` cookie (prompted for when omitted)
         #[arg(long, env = "LUGH_LI_AT", hide_env_values = true)]
         li_at: Option<String>,
@@ -87,10 +100,16 @@ enum ProfileCmd {
     #[command(alias = "ls")]
     List,
     /// Make a profile the default
-    Use { name: String },
+    Use {
+        #[arg(add = ArgValueCandidates::new(profile_names))]
+        name: String,
+    },
     /// Forget a profile and its cookies
     #[command(alias = "rm", alias = "logout")]
-    Remove { name: String },
+    Remove {
+        #[arg(add = ArgValueCandidates::new(profile_names))]
+        name: String,
+    },
     /// Set or show the default job-search location for the selected profile
     Location {
         /// e.g. "Tokyo, Japan"; omit to show the current one
@@ -188,7 +207,7 @@ enum JobsCmd {
     /// Search jobs by keywords, location and description
     #[command(alias = "find")]
     Search(SearchArgs),
-    /// Show a job's full description and apply link
+    /// Show a job's full description and apply link (number from the last list, id or URL)
     Show { job: String },
     /// Print the best link to apply and open it in the browser
     Apply {
@@ -196,6 +215,56 @@ enum JobsCmd {
         /// Only print the link
         #[arg(long)]
         no_open: bool,
+    },
+    /// Saved searches that show only jobs you haven't seen yet; runs them all when
+    /// no subcommand is given
+    Watch {
+        #[command(subcommand)]
+        cmd: Option<WatchCmd>,
+    },
+    /// Track a job: saved, applied, interviewing, offer, rejected, or ignored
+    Mark {
+        /// Number from the last list, job id or URL
+        job: String,
+        #[arg(value_enum)]
+        status: tracker::Status,
+        /// A note to keep with it, e.g. who referred you
+        #[arg(long)]
+        note: Option<String>,
+    },
+    /// Stop tracking a job
+    Unmark { job: String },
+    /// Jobs you are tracking, most recently changed first
+    #[command(alias = "applied")]
+    Tracked {
+        /// Only this status
+        #[arg(long, value_enum)]
+        status: Option<tracker::Status>,
+    },
+}
+
+#[derive(Subcommand)]
+enum WatchCmd {
+    /// Save a search under a name, e.g. `lugh jobs watch add sre-tokyo sre -l Tokyo --recent`
+    Add {
+        name: String,
+        /// The same arguments as `lugh jobs search`
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        search: Vec<String>,
+    },
+    /// Run saved searches (all, or the ones named) and show only new jobs
+    Run {
+        #[arg(add = ArgValueCandidates::new(watch_names))]
+        names: Vec<String>,
+    },
+    /// Saved searches
+    #[command(alias = "ls")]
+    List,
+    /// Delete a saved search
+    #[command(alias = "rm")]
+    Remove {
+        #[arg(add = ArgValueCandidates::new(watch_names))]
+        name: String,
     },
 }
 
@@ -399,6 +468,8 @@ enum ApiCmd {
 }
 
 fn main() {
+    // Shell completion: `source <(COMPLETE=zsh lugh)` (Homebrew installs this).
+    clap_complete::CompleteEnv::with_factory(Cli::command).complete();
     if let Err(e) = run(Cli::parse()) {
         eprintln!("error: {e:#}");
         std::process::exit(1);
@@ -408,7 +479,7 @@ fn main() {
 fn run(cli: Cli) -> Result<()> {
     let store = Store::open()?;
     let pick = cli.profile.as_deref();
-    let session = || -> Result<Voyager> { Ok(Voyager::new(store.resolve(pick)?)) };
+    let session = || -> Result<Voyager> { Ok(Voyager::saved(store.resolve(pick)?, &store)) };
     match cli.cmd {
         Cmd::Profile(c) => profile_cmd(&store, pick, cli.json, c),
         Cmd::Jobs(j) => {
@@ -416,9 +487,9 @@ fn run(cli: Cli) -> Result<()> {
             let signed = if j.guest {
                 None
             } else if pick.is_some() {
-                Some(Voyager::new(store.resolve(pick)?))
+                Some(Voyager::saved(store.resolve(pick)?, &store))
             } else {
-                store.resolve(None).ok().map(Voyager::new)
+                store.resolve(None).ok().map(|p| Voyager::saved(p, &store))
             };
             let client = jobs::Jobs::new(signed, Some(store.cache_file("geo.json")));
             jobs_cmd(&store, pick, &client, cli.json, j.cmd)
@@ -449,6 +520,19 @@ fn run(cli: Cli) -> Result<()> {
 
 // ---------------------------------------------------------------- profiles
 
+/// Profile names, for shell completion.
+fn profile_names() -> Vec<CompletionCandidate> {
+    Store::open()
+        .and_then(|s| s.list())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|p| {
+            let help = p.display_name.unwrap_or_default();
+            CompletionCandidate::new(p.name).help(Some(help.into()))
+        })
+        .collect()
+}
+
 fn prompt_secret(label: &str) -> Result<String> {
     let v = rpassword::prompt_password(format!("{label}: "))?;
     let v = v.trim().trim_matches('"').to_string();
@@ -462,13 +546,32 @@ fn profile_cmd(store: &Store, pick: Option<&str>, json: bool, c: ProfileCmd) -> 
     match c {
         ProfileCmd::Add {
             name,
+            browser,
+            browser_profile,
             li_at,
             jsessionid,
             from_curl,
             no_verify,
         } => {
             store::validate_name(&name)?;
-            let imported = if from_curl {
+            let mut source = None;
+            let imported = if let Some(b) = browser {
+                let found = browsers::choose(b, browser_profile.as_deref())?;
+                eprintln!(
+                    "Reading the LinkedIn session from {} profile \"{}\". If macOS asks for the \"{}\" key,\n\
+                     enter your login password and choose Always Allow, so lugh can refresh it later.",
+                    b.name(),
+                    found.label,
+                    b.keychain().0
+                );
+                let src = browsers::Source {
+                    browser: b,
+                    profile_dir: found.dir,
+                };
+                let s = browsers::read(&src)?;
+                source = Some(src);
+                Some(s)
+            } else if from_curl {
                 use std::io::{IsTerminal, Read};
                 if std::io::stdin().is_terminal() {
                     eprintln!(
@@ -508,15 +611,13 @@ fn profile_cmd(store: &Store, pick: Option<&str>, json: bool, c: ProfileCmd) -> 
                 ),
             };
             let mut p = Profile {
-                name: name.clone(),
                 li_at,
                 jsessionid,
-                display_name: None,
-                public_id: None,
-                member_id: None,
                 location: store.get(&name).ok().and_then(|old| old.location),
                 cookie,
                 user_agent,
+                source,
+                ..Profile::new(&name)
             };
             if !no_verify {
                 let id = me::whoami(&Voyager::new(p.clone()))?;
@@ -528,6 +629,12 @@ fn profile_cmd(store: &Store, pick: Option<&str>, json: bool, c: ProfileCmd) -> 
             match &p.display_name {
                 Some(n) => println!("Signed in '{name}' as {n}."),
                 None => println!("Saved '{name}' (not verified)."),
+            }
+            if let Some(src) = &p.source {
+                println!(
+                    "When LinkedIn ends this session, lugh reads {} again by itself.",
+                    src.browser.name()
+                );
             }
             if store.default_name()?.as_deref() == Some(name.as_str()) {
                 println!("'{name}' is the default profile.");
@@ -603,10 +710,22 @@ fn profile_cmd(store: &Store, pick: Option<&str>, json: bool, c: ProfileCmd) -> 
             let mut rows = Vec::new();
             for p in profiles {
                 let name = p.name.clone();
-                let r = me::whoami(&Voyager::new(p));
+                let source = p.source.clone();
+                let r = me::whoami(&Voyager::saved(p, store));
                 if !json {
                     match &r {
-                        Ok(id) => println!("{name:<16} ok   {}", id.name),
+                        Ok(id) => println!(
+                            "{name:<16} ok   {}{}",
+                            id.name,
+                            source
+                                .as_ref()
+                                .map(|s| format!(
+                                    "  (refreshes from {}: {})",
+                                    s.browser.name(),
+                                    s.profile_dir
+                                ))
+                                .unwrap_or_default()
+                        ),
                         Err(e) => println!("{name:<16} FAIL {e:#}"),
                     }
                 }
@@ -683,153 +802,27 @@ fn jobs_cmd(
 ) -> Result<()> {
     match c {
         JobsCmd::Search(a) => {
-            let mut q = search_query(&a)?;
-            if q.location.is_none() {
-                if let Some(l) = store.resolve(pick).ok().and_then(|p| p.location) {
-                    eprintln!("Searching in {l} (profile default; change with -l)");
-                    q.location = Some(l);
-                }
-            }
-            if q.location.is_none() {
-                if let Some((loc, rest)) =
-                    q.keywords.as_deref().and_then(places::split_trailing_place)
-                {
-                    let place = q.keywords.as_deref().unwrap_or("")[rest.len()..]
-                        .trim()
-                        .to_string();
-                    eprintln!(
-                        "hint: without -l, \"{place}\" only matches posting text, so results can be anywhere.\n      \
-                         Try: lugh jobs search {rest} -l \"{loc}\""
-                    );
-                }
-            }
-            if let Some(place) = q.location.clone() {
-                let unresolved = |why: String| {
-                    eprintln!("warning: {why}");
-                    // Signed-in search would quietly use the member's own location instead.
-                    client.use_guest(&format!(
-                        "searching signed out so the location \"{place}\" still applies"
-                    ));
-                };
-                match client.resolve_geo(&place) {
-                    Ok(Some(g)) => {
-                        if !json && jobs::norm_words(&g.name) != jobs::norm_words(&place) {
-                            eprintln!("Location: {} (geo id {})", g.name, g.id);
-                        }
-                        q.geo_id = Some(g.id);
-                    }
-                    Ok(None) => unresolved(format!(
-                        "LinkedIn has no place matching \"{place}\"; check the spelling or pass a geo id with -l"
-                    )),
-                    Err(e) => unresolved(format!("could not look up \"{place}\": {e:#}")),
-                }
-            }
-            if let Some(c) = &a.company {
-                // Name the company in the query too, then filter on the company field.
-                q.keywords = Some(match q.keywords.take() {
-                    Some(k) if jobs::norm_words(&k).contains(&jobs::norm_words(c)) => k,
-                    Some(k) => format!("{k} {c}"),
-                    None => c.clone(),
-                });
-            }
-            let filtering_desc = !a.desc_has.is_empty() || !a.desc_not.is_empty();
-            let max_scan = if filtering_desc || a.company.is_some() {
-                (a.limit * 4).clamp(50, 200)
-            } else {
-                usize::MAX
-            };
-            let company = a.company.clone();
-            let outcome = client.search(
-                &q,
-                if filtering_desc { max_scan } else { a.limit },
-                max_scan,
-                |c| {
-                    company
-                        .as_deref()
-                        .is_none_or(|w| jobs::company_matches(&c.company, w))
-                },
-            )?;
-            let mut stopped = outcome.stopped;
-            let show_progress = !json && std::io::IsTerminal::is_terminal(&std::io::stderr());
-            let cards = if filtering_desc {
-                // Descriptions are only on the detail page.
-                let mut kept = Vec::new();
-                for (i, card) in outcome.cards.into_iter().enumerate() {
-                    if kept.len() >= a.limit {
-                        break;
-                    }
-                    if show_progress {
-                        eprint!("\rchecking descriptions… {}", i + 1);
-                    }
-                    if i > 0 {
-                        std::thread::sleep(std::time::Duration::from_millis(600));
-                    }
-                    match client.detail(&card.id) {
-                        Ok(d) => {
-                            if jobs::contains_all(&d.description, &a.desc_has)
-                                && !jobs::contains_any(&d.description, &a.desc_not)
-                            {
-                                kept.push(card);
-                            }
-                        }
-                        Err(e) if format!("{e:#}").contains("rate-limit") => {
-                            stopped = Some(format!("{e:#}"));
-                            break;
-                        }
-                        Err(e) => client::debug(&format!("skipping {}: {e:#}", card.id)),
-                    }
-                }
-                if show_progress {
-                    eprint!("\r\x1b[2K");
-                }
-                kept
-            } else {
-                outcome.cards
-            };
-            if let Some(why) = &stopped {
-                eprintln!(
-                    "warning: stopped early with {} of {} jobs: {why}\n         Showing what was found; try again in a minute for more.",
-                    cards.len(),
-                    a.limit
-                );
-            }
-            if cards.is_empty() && stopped.is_none() {
-                if let Some(c) = &a.company {
-                    eprintln!(
-                        "No jobs at a company matching \"{c}\" in the first {} results.",
-                        outcome.scanned
-                    );
-                }
-            }
+            let cards = run_search(store, pick, client, json, &a)?;
+            let book = open_book(store, pick)?;
+            book.set_last_list(&cards)?;
             if json {
-                return print_json(&cards);
+                return print_json(&with_status(&cards, &book));
             }
             if cards.is_empty() {
                 println!("No jobs found.");
+                return Ok(());
             }
-            for (i, c) in cards.iter().enumerate() {
-                println!("{:>2}. {} — {}", i + 1, c.title, c.company);
-                let meta: Vec<&str> = [
-                    Some(c.location.as_str()),
-                    c.posted.as_deref(),
-                    c.salary.as_deref(),
-                ]
-                .into_iter()
-                .flatten()
-                .filter(|s| !s.is_empty())
-                .collect();
-                println!("    {}", meta.join(" · "));
-                println!("    {}", c.url);
-            }
-            if !cards.is_empty() {
-                println!(
-                    "\nDetails: lugh jobs show <id or url>   Apply: lugh jobs apply <id or url>"
-                );
-            }
+            print_cards(&cards, &book, 0);
+            println!(
+                "\nDetails: lugh jobs show <number>   Apply: lugh jobs apply <number>   \
+                 Track: lugh jobs mark <number> applied"
+            );
             Ok(())
         }
         JobsCmd::Show { job } => {
-            let d = client.detail(&job)?;
+            let book = open_book(store, pick)?;
+            let (id, _) = resolve_job(&book, &job)?;
+            let d = client.detail(&id)?;
             let external = d.apply_url.clone();
             if json {
                 let mut v = serde_json::to_value(&d)?;
@@ -848,12 +841,24 @@ fn jobs_cmd(
             for (k, v) in &d.criteria {
                 println!("{k}: {v}");
             }
+            if let Some(t) = book.jobs.get(&d.id) {
+                println!(
+                    "You marked it: {} ({}){}",
+                    t.status.as_str(),
+                    fmt_ms(t.updated as i64 * 1000),
+                    t.note
+                        .as_deref()
+                        .map(|n| format!(" — {n}"))
+                        .unwrap_or_default()
+                );
+            }
             println!("\n{}\n", d.description);
             print_apply(&d, external.as_deref());
             Ok(())
         }
         JobsCmd::Apply { job, no_open } => {
-            let id = jobs::parse_job_id(&job)?;
+            let book = open_book(store, pick)?;
+            let (id, _) = resolve_job(&book, &job)?;
             let external = client.apply_url(&id);
             let link = external.unwrap_or_else(|| jobs::view_url(&id));
             if json {
@@ -862,6 +867,460 @@ fn jobs_cmd(
             println!("{link}");
             if !no_open {
                 util::open_in_browser(&link)?;
+            }
+            if book.status(&id).is_none() && std::io::IsTerminal::is_terminal(&std::io::stderr()) {
+                eprintln!("Once you've applied: lugh jobs mark {id} applied");
+            }
+            Ok(())
+        }
+        JobsCmd::Mark { job, status, note } => {
+            let mut book = open_book(store, pick)?;
+            let (id, mut card) = resolve_job(&book, &job)?;
+            if card.is_none() && !book.jobs.contains_key(&id) {
+                // Fetch the title and company once, so the list is readable.
+                card = client.detail(&id).ok().map(|d| jobs::JobCard {
+                    id: d.id,
+                    title: d.title,
+                    company: d.company,
+                    location: d.location,
+                    posted: d.posted,
+                    salary: None,
+                    url: d.url,
+                });
+            }
+            let t = book.mark(&id, status, card.as_ref(), note).clone();
+            book.save_jobs()?;
+            if json {
+                return print_json(&t);
+            }
+            let what = if t.title.is_empty() {
+                id.clone()
+            } else {
+                format!("{} — {}", t.title, t.company)
+            };
+            println!("Marked {}: {what}", status.as_str());
+            Ok(())
+        }
+        JobsCmd::Unmark { job } => {
+            let mut book = open_book(store, pick)?;
+            let (id, _) = resolve_job(&book, &job)?;
+            match book.jobs.remove(&id) {
+                Some(t) => {
+                    book.save_jobs()?;
+                    println!(
+                        "No longer tracking {}",
+                        if t.title.is_empty() { id } else { t.title }
+                    );
+                }
+                None => println!("{id} was not tracked."),
+            }
+            Ok(())
+        }
+        JobsCmd::Tracked { status } => {
+            let book = open_book(store, pick)?;
+            let mut list: Vec<&tracker::Tracked> = book
+                .jobs
+                .values()
+                .filter(|t| status.is_none_or(|s| t.status == s))
+                .collect();
+            list.sort_by(|a, b| b.updated.cmp(&a.updated));
+            let cards: Vec<jobs::JobCard> = list
+                .iter()
+                .map(|t| jobs::JobCard {
+                    id: t.id.clone(),
+                    title: t.title.clone(),
+                    company: t.company.clone(),
+                    location: String::new(),
+                    posted: None,
+                    salary: None,
+                    url: t.url.clone(),
+                })
+                .collect();
+            book.set_last_list(&cards)?;
+            if json {
+                return print_json(&list);
+            }
+            if list.is_empty() {
+                println!("Nothing tracked yet. Mark a job with `lugh jobs mark <number> applied`.");
+            }
+            for (i, t) in list.iter().enumerate() {
+                let title = if t.title.is_empty() {
+                    t.id.as_str()
+                } else {
+                    t.title.as_str()
+                };
+                let company = if t.company.is_empty() {
+                    String::new()
+                } else {
+                    format!(" — {}", t.company)
+                };
+                println!("{:>2}. [{}] {title}{company}", i + 1, t.status.as_str());
+                println!(
+                    "    {}{}",
+                    fmt_ms(t.updated as i64 * 1000),
+                    t.note
+                        .as_deref()
+                        .map(|n| format!(" · {n}"))
+                        .unwrap_or_default()
+                );
+                println!("    {}", t.url);
+            }
+            Ok(())
+        }
+        JobsCmd::Watch { cmd } => watch_cmd(
+            store,
+            pick,
+            client,
+            json,
+            cmd.unwrap_or(WatchCmd::Run { names: vec![] }),
+        ),
+    }
+}
+
+/// Run a job search, printing warnings and progress to stderr.
+fn run_search(
+    store: &Store,
+    pick: Option<&str>,
+    client: &jobs::Jobs,
+    json: bool,
+    a: &SearchArgs,
+) -> Result<Vec<jobs::JobCard>> {
+    let mut q = search_query(a)?;
+    if q.location.is_none() {
+        if let Some(l) = store.resolve(pick).ok().and_then(|p| p.location) {
+            eprintln!("Searching in {l} (profile default; change with -l)");
+            q.location = Some(l);
+        }
+    }
+    if q.location.is_none() {
+        if let Some((loc, rest)) = q.keywords.as_deref().and_then(places::split_trailing_place) {
+            let place = q.keywords.as_deref().unwrap_or("")[rest.len()..]
+                .trim()
+                .to_string();
+            eprintln!(
+                "hint: without -l, \"{place}\" only matches posting text, so results can be anywhere.\n      \
+                 Try: lugh jobs search {rest} -l \"{loc}\""
+            );
+        }
+    }
+    if let Some(place) = q.location.clone() {
+        let unresolved = |why: String| {
+            eprintln!("warning: {why}");
+            // Signed-in search would quietly use the member's own location instead.
+            client.use_guest(&format!(
+                "searching signed out so the location \"{place}\" still applies"
+            ));
+        };
+        match client.resolve_geo(&place) {
+            Ok(Some(g)) => {
+                if !json && jobs::norm_words(&g.name) != jobs::norm_words(&place) {
+                    eprintln!("Location: {} (geo id {})", g.name, g.id);
+                }
+                q.geo_id = Some(g.id);
+            }
+            Ok(None) => unresolved(format!(
+                "LinkedIn has no place matching \"{place}\"; check the spelling or pass a geo id with -l"
+            )),
+            Err(e) => unresolved(format!("could not look up \"{place}\": {e:#}")),
+        }
+    }
+    if let Some(c) = &a.company {
+        // Name the company in the query too, then filter on the company field.
+        q.keywords = Some(match q.keywords.take() {
+            Some(k) if jobs::norm_words(&k).contains(&jobs::norm_words(c)) => k,
+            Some(k) => format!("{k} {c}"),
+            None => c.clone(),
+        });
+    }
+    let filtering_desc = !a.desc_has.is_empty() || !a.desc_not.is_empty();
+    let max_scan = if filtering_desc || a.company.is_some() {
+        (a.limit * 4).clamp(50, 200)
+    } else {
+        usize::MAX
+    };
+    let company = a.company.clone();
+    let outcome = client.search(
+        &q,
+        if filtering_desc { max_scan } else { a.limit },
+        max_scan,
+        |c| {
+            company
+                .as_deref()
+                .is_none_or(|w| jobs::company_matches(&c.company, w))
+        },
+    )?;
+    let mut stopped = outcome.stopped;
+    let show_progress = !json && std::io::IsTerminal::is_terminal(&std::io::stderr());
+    let cards = if filtering_desc {
+        // Descriptions are only on the detail page.
+        let mut kept = Vec::new();
+        for (i, card) in outcome.cards.into_iter().enumerate() {
+            if kept.len() >= a.limit {
+                break;
+            }
+            if show_progress {
+                eprint!("\rchecking descriptions… {}", i + 1);
+            }
+            if i > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(600));
+            }
+            match client.detail(&card.id) {
+                Ok(d) => {
+                    if jobs::contains_all(&d.description, &a.desc_has)
+                        && !jobs::contains_any(&d.description, &a.desc_not)
+                    {
+                        kept.push(card);
+                    }
+                }
+                Err(e) if format!("{e:#}").contains("rate-limit") => {
+                    stopped = Some(format!("{e:#}"));
+                    break;
+                }
+                Err(e) => client::debug(&format!("skipping {}: {e:#}", card.id)),
+            }
+        }
+        if show_progress {
+            eprint!("\r\x1b[2K");
+        }
+        kept
+    } else {
+        outcome.cards
+    };
+    if let Some(why) = &stopped {
+        eprintln!(
+            "warning: stopped early with {} of {} jobs: {why}\n         Showing what was found; try again in a minute for more.",
+            cards.len(),
+            a.limit
+        );
+    }
+    if cards.is_empty() && stopped.is_none() {
+        if let Some(c) = &a.company {
+            eprintln!(
+                "No jobs at a company matching \"{c}\" in the first {} results.",
+                outcome.scanned
+            );
+        }
+    }
+    Ok(cards)
+}
+
+/// `search` arguments as saved by `lugh jobs watch add`.
+#[derive(Parser)]
+#[command(name = "lugh jobs search", no_binary_name = true)]
+struct SavedSearch {
+    #[command(flatten)]
+    search: SearchArgs,
+}
+
+fn parse_saved(args: &[String]) -> Result<SearchArgs> {
+    SavedSearch::try_parse_from(args)
+        .map(|s| s.search)
+        .map_err(|e| {
+            let msg = e.render().to_string();
+            anyhow::anyhow!("{}", msg.trim().trim_start_matches("error: "))
+        })
+}
+
+fn open_book(store: &Store, pick: Option<&str>) -> Result<tracker::Book> {
+    // Per profile; signed-out use shares one book.
+    let name = store
+        .resolve(pick)
+        .map(|p| p.name)
+        .unwrap_or_else(|_| ".guest".to_string());
+    tracker::Book::open(store.data_dir(&name)?)
+}
+
+/// Watch names, for shell completion.
+fn watch_names() -> Vec<CompletionCandidate> {
+    let pick = std::env::var("LUGH_PROFILE").ok();
+    Store::open()
+        .and_then(|s| open_book(&s, pick.as_deref()))
+        .map(|b| {
+            b.watches
+                .into_keys()
+                .map(CompletionCandidate::new)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn with_status(cards: &[jobs::JobCard], book: &tracker::Book) -> Vec<serde_json::Value> {
+    cards
+        .iter()
+        .map(|c| {
+            let mut v = serde_json::to_value(c).unwrap_or_default();
+            v["status"] = serde_json::json!(book.status(&c.id).map(|s| s.as_str()));
+            v
+        })
+        .collect()
+}
+
+fn print_cards(cards: &[jobs::JobCard], book: &tracker::Book, offset: usize) {
+    for (i, c) in cards.iter().enumerate() {
+        let tag = book
+            .status(&c.id)
+            .map(|s| format!("  [{}]", s.as_str()))
+            .unwrap_or_default();
+        println!("{:>2}. {} — {}{tag}", offset + i + 1, c.title, c.company);
+        let meta: Vec<&str> = [
+            Some(c.location.as_str()),
+            c.posted.as_deref(),
+            c.salary.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|s| !s.is_empty())
+        .collect();
+        if !meta.is_empty() {
+            println!("    {}", meta.join(" · "));
+        }
+        println!("    {}", c.url);
+    }
+}
+
+/// A job argument: a number from the last list, a job id, URN or URL.
+fn resolve_job(book: &tracker::Book, input: &str) -> Result<(String, Option<jobs::JobCard>)> {
+    let last = book.last_list();
+    if let Some(n) = tracker::list_position(input) {
+        if last.is_empty() {
+            bail!(
+                "'{input}' looks like a list number, but there is no list to pick from; \
+                 run `lugh jobs search` or `lugh jobs tracked` first, or use the job id"
+            );
+        }
+        let card = last.get(n - 1).cloned().with_context(|| {
+            format!(
+                "the last list has {} jobs, so there is no number {n}",
+                last.len()
+            )
+        })?;
+        return Ok((card.id.clone(), Some(card)));
+    }
+    let id = jobs::parse_job_id(input)?;
+    let card = last.into_iter().find(|c| c.id == id);
+    Ok((id, card))
+}
+
+fn watch_cmd(
+    store: &Store,
+    pick: Option<&str>,
+    client: &jobs::Jobs,
+    json: bool,
+    c: WatchCmd,
+) -> Result<()> {
+    let mut book = open_book(store, pick)?;
+    match c {
+        WatchCmd::Add { name, search } => {
+            tracker::validate_watch_name(&name)?;
+            let a = parse_saved(&search)?;
+            let replaced = book.watches.contains_key(&name);
+            book.watches.insert(
+                name.clone(),
+                tracker::Watch {
+                    args: search,
+                    ..Default::default()
+                },
+            );
+            book.save_watches()?;
+            println!(
+                "{} watch '{name}'. Run `lugh jobs watch` to see its jobs; after that, only new ones.",
+                if replaced { "Replaced" } else { "Saved" }
+            );
+            if !a.recent && a.posted.is_none() {
+                println!("Tip: add --recent or --posted week so new postings show up first.");
+            }
+            Ok(())
+        }
+        WatchCmd::List => {
+            if json {
+                return print_json(&book.watches.iter().map(|(n, w)| {
+                    serde_json::json!({ "name": n, "search": w.args, "seen": w.seen.len(), "last_run": w.last_run })
+                }).collect::<Vec<_>>());
+            }
+            if book.watches.is_empty() {
+                println!("No watches. Add one with `lugh jobs watch add <name> <search…>`.");
+            }
+            for (n, w) in &book.watches {
+                let last = w
+                    .last_run
+                    .map(|t| format!("last run {}", fmt_ms(t as i64 * 1000)))
+                    .unwrap_or_else(|| "not run yet".into());
+                println!(
+                    "{n:<20} {}   ({last}, {} seen)",
+                    w.args
+                        .iter()
+                        .map(|x| if x.contains(' ') {
+                            format!("\"{x}\"")
+                        } else {
+                            x.clone()
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                    w.seen.len()
+                );
+            }
+            Ok(())
+        }
+        WatchCmd::Remove { name } => {
+            if book.watches.remove(&name).is_none() {
+                bail!("no watch named '{name}'");
+            }
+            book.save_watches()?;
+            println!("Removed watch '{name}'.");
+            Ok(())
+        }
+        WatchCmd::Run { names } => {
+            let names: Vec<String> = if names.is_empty() {
+                book.watches.keys().cloned().collect()
+            } else {
+                for n in &names {
+                    if !book.watches.contains_key(n) {
+                        bail!("no watch named '{n}'. See `lugh jobs watch list`");
+                    }
+                }
+                names
+            };
+            if names.is_empty() {
+                bail!(
+                    "no watches yet. Add one: lugh jobs watch add sre-tokyo sre -l Tokyo --recent"
+                );
+            }
+            let mut shown: Vec<jobs::JobCard> = Vec::new();
+            let mut out = serde_json::Map::new();
+            for (i, name) in names.iter().enumerate() {
+                if i > 0 {
+                    std::thread::sleep(std::time::Duration::from_secs(2));
+                }
+                let args = book.watches[name].args.clone();
+                let first = book.watches[name].last_run.is_none();
+                let cards = parse_saved(&args)
+                    .and_then(|a| run_search(store, pick, client, true, &a))
+                    .with_context(|| format!("watch '{name}'"))?;
+                let total = cards.len();
+                let new = book.take_new(name, cards);
+                book.save_watches()?;
+                if json {
+                    out.insert(name.clone(), serde_json::json!(with_status(&new, &book)));
+                } else {
+                    if first {
+                        println!("== {name}: first run, {} jobs ==", new.len());
+                    } else {
+                        println!("== {name}: {} new of {total} ==", new.len());
+                    }
+                    print_cards(&new, &book, shown.len());
+                    println!();
+                }
+                shown.extend(new);
+            }
+            if !shown.is_empty() {
+                // Keep the previous list's numbers when nothing new was shown.
+                book.set_last_list(&shown)?;
+            }
+            if json {
+                return print_json(&out);
+            }
+            if !shown.is_empty() {
+                println!("Details: lugh jobs show <number>   Track: lugh jobs mark <number> applied|ignored");
             }
             Ok(())
         }
@@ -1470,7 +1929,7 @@ fn msg_cmd(store: &Store, pick: Option<&str>, json: bool, c: MsgCmd) -> Result<(
             let mut failed = 0;
             for p in profiles {
                 let name = p.name.clone();
-                let v = Voyager::new(p);
+                let v = Voyager::saved(p, store);
                 let mut convs = match messages::list(&v) {
                     Ok(c) => c,
                     Err(e) if many => {
@@ -1537,7 +1996,7 @@ fn msg_cmd(store: &Store, pick: Option<&str>, json: bool, c: MsgCmd) -> Result<(
             conversation,
             limit,
         } => {
-            let v = Voyager::new(store.resolve(pick)?);
+            let v = Voyager::saved(store.resolve(pick)?, store);
             let mut msgs = messages::thread(&v, &conversation)?;
             if msgs.len() > limit {
                 msgs.drain(..msgs.len() - limit);
@@ -1557,7 +2016,7 @@ fn msg_cmd(store: &Store, pick: Option<&str>, json: bool, c: MsgCmd) -> Result<(
             text,
             dry_run,
         } => {
-            let mut v = Voyager::new(store.resolve(pick)?);
+            let mut v = Voyager::saved(store.resolve(pick)?, store);
             v.dry_run = dry_run;
             match (conversation, to) {
                 (Some(c), _) => messages::send(&v, &c, &text)?,
@@ -1570,7 +2029,7 @@ fn msg_cmd(store: &Store, pick: Option<&str>, json: bool, c: MsgCmd) -> Result<(
             Ok(())
         }
         MsgCmd::MarkRead { conversation } => {
-            let v = Voyager::new(store.resolve(pick)?);
+            let v = Voyager::saved(store.resolve(pick)?, store);
             messages::mark_read(&v, &conversation)?;
             println!("Marked as read.");
             Ok(())

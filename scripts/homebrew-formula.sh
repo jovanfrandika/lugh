@@ -35,12 +35,14 @@ class Lugh < Formula
 
   def install
     bin.install "lugh"
+    generate_completions_from_executable(bin/"lugh", shell_parameter_format: :clap)
   end
 
   def caveats
     <<~EOS
-      Job search works right away. For everything else, sign in a profile:
-        lugh profile add <name>
+      Job search works right away. For everything else, sign in a profile.
+      On macOS, read it from your browser (it then refreshes itself):
+        lugh profile add <name> --browser brave
     EOS
   end
 

@@ -31,7 +31,7 @@ pub struct SearchQuery {
     pub distance_miles: Option<u32>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
 pub struct JobCard {
     pub id: String,
     pub title: String,
