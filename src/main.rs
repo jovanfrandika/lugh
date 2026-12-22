@@ -176,7 +176,7 @@ struct SearchArgs {
     /// Only jobs with LinkedIn Easy Apply
     #[arg(long)]
     easy_apply: bool,
-    /// Newest first instead of most relevant
+    /// Newest first instead of most relevant (looks at up to 50 matches, or -n if larger)
     #[arg(long)]
     recent: bool,
     /// Radius around --location, in miles
@@ -1040,22 +1040,36 @@ fn run_search(
         usize::MAX
     };
     let company = a.company.clone();
-    let outcome = client.search(
-        &q,
-        if filtering_desc { max_scan } else { a.limit },
-        max_scan,
-        |c| {
-            company
-                .as_deref()
-                .is_none_or(|w| jobs::company_matches(&c.company, w))
-        },
-    )?;
+    // LinkedIn's signed-in search doesn't reliably apply the date sort, so for
+    // --recent fetch a wider batch and sort it here before cutting to -n.
+    let want = if filtering_desc {
+        max_scan
+    } else if a.recent {
+        a.limit.max(50)
+    } else {
+        a.limit
+    };
+    let outcome = client.search(&q, want, max_scan, |c| {
+        company
+            .as_deref()
+            .is_none_or(|w| jobs::company_matches(&c.company, w))
+    })?;
     let mut stopped = outcome.stopped;
+    let mut found = outcome.cards;
+    if a.recent {
+        // Newest first; undated last. Dates are ISO, so they sort as text.
+        found.sort_by(|x, y| {
+            y.posted
+                .is_some()
+                .cmp(&x.posted.is_some())
+                .then(y.posted.cmp(&x.posted))
+        });
+    }
     let show_progress = !json && std::io::IsTerminal::is_terminal(&std::io::stderr());
     let cards = if filtering_desc {
         // Descriptions are only on the detail page.
         let mut kept = Vec::new();
-        for (i, card) in outcome.cards.into_iter().enumerate() {
+        for (i, card) in found.into_iter().enumerate() {
             if kept.len() >= a.limit {
                 break;
             }
@@ -1085,19 +1099,9 @@ fn run_search(
         }
         kept
     } else {
-        outcome.cards
+        found.truncate(a.limit);
+        found
     };
-    let mut cards = cards;
-    if a.recent {
-        // LinkedIn's signed-in search doesn't always honour the date sort, so
-        // order what came back newest first (undated last; ISO dates sort as text).
-        cards.sort_by(|x, y| {
-            y.posted
-                .is_some()
-                .cmp(&x.posted.is_some())
-                .then(y.posted.cmp(&x.posted))
-        });
-    }
     if let Some(why) = &stopped {
         eprintln!(
             "warning: stopped early with {} of {} jobs: {why}\n         Showing what was found; try again in a minute for more.",
