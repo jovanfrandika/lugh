@@ -57,7 +57,11 @@ browser profile per LinkedIn account; `--browser-profile` takes its name from th
 browser's profile menu, or its folder (`Default`, `Profile 1`).
 
 Only `linkedin.com` cookies are read, and they're stored like any other lugh profile
-(below). This hasn't been tried on a live account yet.
+(below). Signing in this way is tried on a live account with Brave; the refresh after
+LinkedIn ends a session hasn't happened for real yet.
+
+Run it from your own terminal. If macOS blocks lugh from the browser's files, lugh says
+so; give the terminal app Full Disk Access in System Settings → Privacy & Security.
 
 ### Copying a request (any OS)
 
@@ -272,10 +276,11 @@ from DevTools → Network and set `LUGH_QUERY_CONVERSATIONS` to its `queryId` va
 ## Caveats
 
 - Tried on a live account: job search (signed in and out), job details and apply links,
-  the inbox, reading threads, replying in an existing conversation, invitations, and
-  editing your headline, positions and a new profile language.
-- Not yet tried on a live account: reading the session from a browser (`--browser`) and
-  refreshing it, the first message to someone with `messages send --to`, comments,
+  the inbox, reading threads, replying in an existing conversation, invitations,
+  editing your headline, positions and a new profile language, and signing in with
+  `--browser brave`.
+- Not yet tried on a live account: refreshing a `--browser` session after LinkedIn ends
+  it, the first message to someone with `messages send --to`, comments,
   reactions and resume upload. Try them with `--dry-run` where there is one, and open an
   issue with the `LUGH_DEBUG=1` output if one fails.
 - Everything except signed-out job search uses LinkedIn's undocumented internal API,
