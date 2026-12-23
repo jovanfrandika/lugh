@@ -210,10 +210,29 @@ mod mac {
     }
 
     /// Browser profiles (folder, menu name) from `Local State`, or every folder with cookies.
-    fn profiles(root: &Path) -> Vec<(String, String)> {
-        let state: Option<serde_json::Value> = std::fs::read(root.join("Local State"))
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok());
+    /// An I/O error, with what to do about the common macOS privacy refusal.
+    fn read_error(path: &Path, e: std::io::Error) -> anyhow::Error {
+        let hint = if e.kind() == std::io::ErrorKind::PermissionDenied {
+            ". macOS (or a sandbox) is blocking access to the browser's files: run lugh in your own \
+             terminal, and if it still fails, give that terminal app Full Disk Access in System \
+             Settings → Privacy & Security"
+        } else {
+            ""
+        };
+        anyhow::anyhow!("can't read {}: {e}{hint}", path.display())
+    }
+
+    /// Browser profiles (folder, menu name) from `Local State`, or every folder with cookies.
+    fn profiles(root: &Path) -> Result<Vec<(String, String)>> {
+        // Listing the folder first turns a privacy refusal into a clear error
+        // instead of "no profiles".
+        let entries = std::fs::read_dir(root).map_err(|e| read_error(root, e))?;
+        let state_path = root.join("Local State");
+        let state: Option<serde_json::Value> = match std::fs::read(&state_path) {
+            Ok(b) => serde_json::from_slice(&b).ok(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(read_error(&state_path, e)),
+        };
         let mut out: Vec<(String, String)> = state
             .as_ref()
             .and_then(|s| s.pointer("/profile/info_cache"))
@@ -228,17 +247,15 @@ mod mac {
             })
             .unwrap_or_default();
         if out.is_empty() {
-            if let Ok(rd) = std::fs::read_dir(root) {
-                for e in rd.flatten() {
-                    let dir = e.file_name().to_string_lossy().into_owned();
-                    if cookie_db(&e.path()).is_some() {
-                        out.push((dir.clone(), dir));
-                    }
+            for e in entries.flatten() {
+                let dir = e.file_name().to_string_lossy().into_owned();
+                if cookie_db(&e.path()).is_some() {
+                    out.push((dir.clone(), dir));
                 }
             }
         }
         out.sort();
-        out
+        Ok(out)
     }
 
     /// A private copy of the cookie database: the browser keeps the original locked.
@@ -254,8 +271,7 @@ mod mac {
             let dir = std::env::temp_dir().join(format!("lugh-{}-{nanos}", std::process::id()));
             std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
             let me = TempCopy(dir);
-            std::fs::copy(db, me.0.join("Cookies"))
-                .with_context(|| format!("reading {}", db.display()))?;
+            std::fs::copy(db, me.0.join("Cookies")).map_err(|e| read_error(db, e))?;
             for ext in ["-journal", "-wal"] {
                 let side = PathBuf::from(format!("{}{ext}", db.display()));
                 if side.is_file() {
@@ -323,7 +339,7 @@ mod mac {
         let root = root(b)?;
         let mut found = Vec::new();
         let mut notes = Vec::new();
-        let all = profiles(&root);
+        let all = profiles(&root)?;
         for (dir, label) in &all {
             let name = format!("\"{label}\" ({dir})");
             let Some(db) = cookie_db(&root.join(dir)) else {
