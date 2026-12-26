@@ -291,11 +291,16 @@ from DevTools → Network and set `LUGH_QUERY_CONVERSATIONS` to its `queryId` va
 ## Development
 
 ```sh
-cargo test
+cargo test                                   # unit tests, plus tests/cli.rs
 cargo clippy --all-targets -- -D warnings
 ```
 
-Releases: push a `vX.Y.Z` tag. CI builds macOS, Linux and Windows binaries, publishes a
+`tests/cli.rs` runs the built binary against a throwaway `LUGH_HOME` (profiles, watches,
+tracking, completion) and never touches the network. CI runs fmt, clippy and every test
+on Linux, macOS and Windows for each push and pull request.
+
+Releases: push a `vX.Y.Z` tag. The same checks run first and nothing is published if
+they fail; then CI builds macOS, Linux and Windows binaries, publishes a
 GitHub release and updates the formula in `jovanfrandika/homebrew-tap` (needs the
 `HOMEBREW_TAP_DEPLOY_KEY` secret).
 
